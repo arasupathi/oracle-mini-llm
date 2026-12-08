@@ -1,0 +1,2771 @@
+INCIDENT: Tablespace full
+ERROR: ORA-01653
+DATABASE: ERPDB version 19.26 on host dbhost12
+SYMPTOM: The batch job loading FIN.ORDERS stopped. New rows cannot be inserted.
+ALERT LOG:
+ORA-01653: unable to extend table FIN.ORDERS by 8192 in tablespace FIN_DATA
+DIAGNOSIS:
+1. Check how full the tablespace is:
+SQL> select tablespace_name, used_percent from dba_tablespace_usage_metrics where tablespace_name = 'FIN_DATA';
+The tablespace FIN_DATA is 99 percent used.
+2. Check the datafiles and autoextend:
+SQL> select file_name, bytes/1024/1024 mb, autoextensible from dba_data_files where tablespace_name = 'FIN_DATA';
+ROOT CAUSE: Data growth filled tablespace FIN_DATA. The datafiles reached their maximum size, so the segment cannot extend.
+FIX: Add a datafile to the tablespace:
+SQL> alter tablespace FIN_DATA add datafile '+DATA' size 30g autoextend on next 1g maxsize 32767m;
+Then ask the application team to retry the insert.
+PREVENTION: Monitor used_percent and raise an alert at 85 percent. Review the growth trend of FIN_DATA every month.
+
+INCIDENT: Deadlock
+ERROR: ORA-00060
+DATABASE: MESPROD version 19.26 on host blr-ora-02
+SYMPTOM: A batch program fails from time to time with a deadlock error on PAYSLIPS.
+ALERT LOG:
+ORA-00060: deadlock detected while waiting for resource
+The alert log points to a trace file that contains the deadlock graph.
+DIAGNOSIS:
+1. Open the trace file named in the alert log and read the deadlock graph. It shows two sessions, each holding a TX lock in exclusive mode and waiting for the lock held by the other.
+2. Check for foreign keys without an index:
+SQL> select table_name, constraint_name from dba_constraints where constraint_type = 'R' and owner = 'INV';
+ROOT CAUSE: The application locks rows in a different order in two code paths. A deadlock is an application design problem, not a database bug.
+FIX: Oracle already resolved the deadlock by rolling back one statement. The failed session must roll back and retry. The real fix is in the application: lock rows in the same order in every transaction, and create an index on unindexed foreign key columns.
+PREVENTION: Review the deadlock graph with the developers. Keep transactions short and lock rows in a consistent order.
+
+INCIDENT: Archiver stuck, recovery area full
+ERROR: ORA-00257
+DATABASE: MESPROD version 19.21 on host blr-ora-02
+SYMPTOM: The database is frozen. DML sessions wait on log file switch (archiving needed).
+ALERT LOG:
+ORA-00257: Archiver error. Connect AS SYSDBA only until resolved.
+ORA-19809: limit exceeded for recovery files
+ORA-19815: WARNING: db_recovery_file_dest_size of 300G is 100.00% used
+DIAGNOSIS:
+1. Check the fast recovery area usage:
+SQL> select file_type, percent_space_used, percent_space_reclaimable from v$recovery_area_usage;
+ARCHIVED LOG is using almost all the space and nothing is reclaimable.
+2. Check the size limit:
+SQL> show parameter db_recovery_file_dest_size
+ROOT CAUSE: The archive log backup job failed for two days. Archived logs were not deleted, the recovery area filled up, and the archiver process is stuck.
+FIX: Free space by backing up and deleting archived logs:
+RMAN> backup archivelog all delete input;
+If you need space immediately, increase the limit:
+SQL> alter system set db_recovery_file_dest_size = 600g scope=both;
+The archiver resumes automatically and sessions continue.
+PREVENTION: Monitor v$recovery_area_usage and alert at 80 percent. Make sure the archive log backup job runs and reports failures.
+
+INCIDENT: ASM diskgroup full
+ERROR: ORA-15041
+DATABASE: BILLDB version 19.21 on host exa-db03
+SYMPTOM: Backups and datafile extensions fail because diskgroup FRA has no space.
+ALERT LOG:
+ORA-15041: diskgroup "FRA" space exhausted
+DIAGNOSIS:
+1. Check diskgroup space:
+SQL> select name, type, total_mb, free_mb, usable_file_mb from v$asm_diskgroup;
+Diskgroup FRA has 120 MB free and usable_file_mb is close to zero.
+2. The same check from the command line:
+$ asmcmd lsdg
+ROOT CAUSE: Database growth consumed diskgroup FRA. No new extents can be allocated for any file in the diskgroup.
+FIX: Add a disk to the diskgroup and let ASM rebalance:
+SQL> alter diskgroup FRA add disk '/dev/mapper/asm_fra05' rebalance power 8;
+Monitor the rebalance:
+SQL> select operation, state, power, est_minutes from v$asm_operation;
+Space becomes available while the rebalance runs.
+PREVENTION: Alert on usable_file_mb, not only on free_mb. Plan capacity before the diskgroup passes 80 percent.
+
+INCIDENT: ASM diskgroup full
+ERROR: ORA-15041
+DATABASE: BILLDB version 19.24 on host dbhost07
+SYMPTOM: Adding a datafile fails. Datafiles in diskgroup DATA01 cannot autoextend.
+ALERT LOG:
+ORA-15041: diskgroup "DATA01" space exhausted
+DIAGNOSIS:
+1. Check diskgroup space:
+SQL> select name, type, total_mb, free_mb, usable_file_mb from v$asm_diskgroup;
+Diskgroup DATA01 has 980 MB free and usable_file_mb is close to zero.
+2. The same check from the command line:
+$ asmcmd lsdg
+ROOT CAUSE: Diskgroup DATA01 is full. With normal redundancy every extent is mirrored, so usable_file_mb is the number that matters, not free_mb.
+FIX: Add a disk to the diskgroup and let ASM rebalance:
+SQL> alter diskgroup DATA01 add disk '/dev/mapper/asm_data0107' rebalance power 8;
+Monitor the rebalance:
+SQL> select operation, state, power, est_minutes from v$asm_operation;
+Space becomes available while the rebalance runs.
+PREVENTION: Alert on usable_file_mb, not only on free_mb. Plan capacity before the diskgroup passes 80 percent.
+
+INCIDENT: RAC node eviction
+ERROR: CRS-1607
+DATABASE: MESPROD version 19.26 on host dbhost07
+SYMPTOM: Node racnode1 rebooted without warning. Instances on racnode1 went down and sessions failed over to racnode2.
+ALERT LOG:
+CRS-1612: Network communication with node racnode1 (2) has been missing for 50% of the timeout interval.
+CRS-1610: Network communication with node racnode1 (2) has been missing for 90% of the timeout interval.
+CRS-1607: Node racnode1 is being evicted in cluster incarnation 412345678
+DIAGNOSIS:
+1. Read the ocssd trace on both nodes and compare the timestamps of the missed network heartbeats.
+Check the CSS timeout:
+$ crsctl get css misscount
+The misscount is 30 seconds.
+2. Check the private interconnect:
+$ oifcfg getif
+$ ping -I eth1 -c 5 racnode2-priv
+Check /var/log/messages for link down messages on the private interface. Check OSWatcher data for CPU and memory starvation at the time of the eviction.
+ROOT CAUSE: Node racnode1 was starved of CPU and memory, so the ocssd process could not send the network heartbeat in time. After 30 seconds the other node evicted it.
+FIX: Repair the private network: check the NIC, the cable, the switch port and the bonding configuration. After the network is stable, start the clusterware on the evicted node:
+# crsctl start crs
+Then verify:
+$ crsctl check cluster -all
+$ crsctl stat res -t
+PREVENTION: Use redundant private interfaces. Monitor packet loss on the interconnect. Keep OSWatcher running so that evidence is available.
+
+INCIDENT: Tablespace full
+ERROR: ORA-01653
+DATABASE: LOGIDB version 23.26.1 on host blr-ora-02
+SYMPTOM: The batch job loading HRMS.ORDERS stopped. New rows cannot be inserted.
+ALERT LOG:
+ORA-01653: unable to extend table HRMS.ORDERS by 8192 in tablespace APP_DATA
+DIAGNOSIS:
+1. Check how full the tablespace is:
+SQL> select tablespace_name, used_percent from dba_tablespace_usage_metrics where tablespace_name = 'APP_DATA';
+The tablespace APP_DATA is 100 percent used.
+2. Check the datafiles and autoextend:
+SQL> select file_name, bytes/1024/1024 mb, autoextensible from dba_data_files where tablespace_name = 'APP_DATA';
+ROOT CAUSE: Data growth filled tablespace APP_DATA. The datafiles reached their maximum size, so the segment cannot extend.
+FIX: Add a datafile to the tablespace:
+SQL> alter tablespace APP_DATA add datafile '+DATA' size 5g autoextend on next 1g maxsize 32767m;
+Then ask the application team to retry the insert.
+PREVENTION: Monitor used_percent and raise an alert at 85 percent. Review the growth trend of APP_DATA every month.
+
+INCIDENT: Blocking session, row lock contention
+ERROR: enq: TX - row lock contention
+DATABASE: PRODFIN version 19.26 on host ora-prd-04
+SYMPTOM: Updates on INVOICES are stuck. Active sessions keep increasing.
+ALERT LOG:
+No ORA error in the alert log. Sessions are waiting on event enq: TX - row lock contention.
+DIAGNOSIS:
+1. Find the blocker:
+SQL> select sid, serial#, blocking_session, event, seconds_in_wait from v$session where blocking_session is not null;
+Several sessions are blocked by session 388 for 1800 seconds.
+2. Check what the blocker is doing:
+SQL> select sid, serial#, status, sql_id, last_call_et from v$session where sid = 388;
+The blocking session is INACTIVE. It updated rows and never committed.
+ROOT CAUSE: A user ran an update from a SQL tool and left the transaction open. The row locks are held until commit.
+FIX: Ask the owner of the blocking session to commit or roll back. If the owner cannot be reached, kill the blocker:
+SQL> alter system kill session '388,5521' immediate;
+The waiting sessions continue as soon as the lock is released.
+PREVENTION: Keep transactions short. Applications must commit promptly. Set an idle timeout for sessions that hold locks.
+
+INCIDENT: RAC node eviction
+ERROR: CRS-1607
+DATABASE: PAYPRD version 19.26 on host exa-db03
+SYMPTOM: The cluster evicted node racnode1. Services relocated to racnode2.
+ALERT LOG:
+CRS-1612: Network communication with node racnode1 (2) has been missing for 50% of the timeout interval.
+CRS-1610: Network communication with node racnode1 (2) has been missing for 90% of the timeout interval.
+CRS-1607: Node racnode1 is being evicted in cluster incarnation 412345678
+DIAGNOSIS:
+1. Read the ocssd trace on both nodes and compare the timestamps of the missed network heartbeats.
+Check the CSS timeout:
+$ crsctl get css misscount
+The misscount is 30 seconds.
+2. Check the private interconnect:
+$ oifcfg getif
+$ ping -I eth1 -c 5 racnode2-priv
+Check /var/log/messages for link down messages on the private interface. Check OSWatcher data for CPU and memory starvation at the time of the eviction.
+ROOT CAUSE: The private interconnect between the nodes failed. Node racnode1 missed the network heartbeat for longer than misscount, so CSS evicted it to protect the cluster from split brain.
+FIX: Repair the private network: check the NIC, the cable, the switch port and the bonding configuration. After the network is stable, start the clusterware on the evicted node:
+# crsctl start crs
+Then verify:
+$ crsctl check cluster -all
+$ crsctl stat res -t
+PREVENTION: Use redundant private interfaces. Monitor packet loss on the interconnect. Keep OSWatcher running so that evidence is available.
+
+INCIDENT: Temp tablespace full
+ERROR: ORA-01652
+DATABASE: DWHPROD version 19.24 on host racnode1
+SYMPTOM: A report from schema FIN fails during a large sort. Other sessions also start failing.
+ALERT LOG:
+ORA-01652: unable to extend temp segment by 128 in tablespace TEMP
+DIAGNOSIS:
+1. Check temp space:
+SQL> select tablespace_name, tablespace_size/1024/1024 mb, free_space/1024/1024 free_mb from dba_temp_free_space;
+2. Find which session is using temp:
+SQL> select s.sid, s.username, u.segtype, u.blocks from v$tempseg_usage u, v$session s where u.session_addr = s.saddr order by u.blocks desc;
+One session is using most of the temp space for a hash join.
+ROOT CAUSE: The temp tablespace is too small for the workload. Several parallel queries were sorting at the same time.
+FIX: Add a tempfile for immediate relief:
+SQL> alter tablespace TEMP add tempfile '+DATA' size 30g;
+Then tune the SQL statement that uses the most temp space. Check the join conditions and the execution plan.
+PREVENTION: Monitor temp usage. Review SQL that uses large sorts. Consider a separate temp tablespace for batch users.
+
+INCIDENT: Data Guard standby lag
+ERROR: ORA-16853
+DATABASE: DWHPROD version 23.26.1 on host dbhost12
+SYMPTOM: Monitoring reports that the standby apply lag is 90 minutes and growing.
+ALERT LOG:
+ORA-16853: apply lag has exceeded specified threshold
+DIAGNOSIS:
+1. Check the lag on the standby:
+SQL> select name, value, time_computed from v$dataguard_stats where name in ('transport lag', 'apply lag');
+2. Check the broker and the gap:
+DGMGRL> show configuration;
+SQL> select thread#, low_sequence#, high_sequence# from v$archive_gap;
+There is a gap starting at sequence 88211.
+SQL> select process, status, sequence# from v$managed_standby;
+The MRP process is waiting for the missing log.
+ROOT CAUSE: The managed recovery process stopped after an error and was not restarted. Redo is arriving but nobody applies it, so the apply lag grows.
+FIX: Fix redo transport first and check log_archive_dest_2 on the primary. If recovery is stopped, start it on the standby:
+SQL> alter database recover managed standby database disconnect from session;
+If logs are missing, restore them on the primary so that they can be shipped, and the gap resolves automatically.
+PREVENTION: Alert on transport lag and apply lag separately. Check the broker status every day.
+
+INCIDENT: Archiver stuck, recovery area full
+ERROR: ORA-00257
+DATABASE: ERPDB version 19.21 on host racnode2
+SYMPTOM: The database is frozen. DML sessions wait on log file switch (archiving needed).
+ALERT LOG:
+ORA-00257: Archiver error. Connect AS SYSDBA only until resolved.
+ORA-19809: limit exceeded for recovery files
+ORA-19815: WARNING: db_recovery_file_dest_size of 300G is 100.00% used
+DIAGNOSIS:
+1. Check the fast recovery area usage:
+SQL> select file_type, percent_space_used, percent_space_reclaimable from v$recovery_area_usage;
+ARCHIVED LOG is using almost all the space and nothing is reclaimable.
+2. Check the size limit:
+SQL> show parameter db_recovery_file_dest_size
+ROOT CAUSE: The archive log backup job failed for two days. Archived logs were not deleted, the recovery area filled up, and the archiver process is stuck.
+FIX: Free space by backing up and deleting archived logs:
+RMAN> backup archivelog all delete input;
+If you need space immediately, increase the limit:
+SQL> alter system set db_recovery_file_dest_size = 600g scope=both;
+The archiver resumes automatically and sessions continue.
+PREVENTION: Monitor v$recovery_area_usage and alert at 80 percent. Make sure the archive log backup job runs and reports failures.
+
+INCIDENT: Deadlock
+ERROR: ORA-00060
+DATABASE: PAYPRD version 19.26 on host ora-prd-04
+SYMPTOM: Two application jobs fail when they run at the same time. Each one works when it runs alone.
+ALERT LOG:
+ORA-00060: deadlock detected while waiting for resource
+The alert log points to a trace file that contains the deadlock graph.
+DIAGNOSIS:
+1. Open the trace file named in the alert log and read the deadlock graph. It shows two sessions, each holding a TX lock in exclusive mode and waiting for the lock held by the other.
+2. Check for foreign keys without an index:
+SQL> select table_name, constraint_name from dba_constraints where constraint_type = 'R' and owner = 'APPUSER';
+ROOT CAUSE: Session one locked a row in STOCK_MOVES and then wanted a row in INVOICES. Session two locked the same rows in the opposite order. Each waits for the other, so Oracle detects the deadlock and rolls back one statement.
+FIX: Oracle already resolved the deadlock by rolling back one statement. The failed session must roll back and retry. The real fix is in the application: lock rows in the same order in every transaction, and create an index on unindexed foreign key columns.
+PREVENTION: Review the deadlock graph with the developers. Keep transactions short and lock rows in a consistent order.
+
+INCIDENT: Blocking session, row lock contention
+ERROR: enq: TX - row lock contention
+DATABASE: DWHPROD version 19.26 on host racnode2
+SYMPTOM: Users say the screen hangs when they update PAYSLIPS. No error is shown, the session just waits.
+ALERT LOG:
+No ORA error in the alert log. Sessions are waiting on event enq: TX - row lock contention.
+DIAGNOSIS:
+1. Find the blocker:
+SQL> select sid, serial#, blocking_session, event, seconds_in_wait from v$session where blocking_session is not null;
+Several sessions are blocked by session 733 for 600 seconds.
+2. Check what the blocker is doing:
+SQL> select sid, serial#, status, sql_id, last_call_et from v$session where sid = 733;
+The blocking session is INACTIVE. It updated rows and never committed.
+ROOT CAUSE: A session updated rows and did not commit or roll back. Other sessions that want the same rows must wait until the lock is released.
+FIX: Ask the owner of the blocking session to commit or roll back. If the owner cannot be reached, kill the blocker:
+SQL> alter system kill session '733,5521' immediate;
+The waiting sessions continue as soon as the lock is released.
+PREVENTION: Keep transactions short. Applications must commit promptly. Set an idle timeout for sessions that hold locks.
+
+INCIDENT: Tablespace full
+ERROR: ORA-01653
+DATABASE: CRMPRD version 19.21 on host dbhost07
+SYMPTOM: Application inserts into INV.PAYSLIPS are failing. Users report that saving a record returns an error.
+ALERT LOG:
+ORA-01653: unable to extend table INV.PAYSLIPS by 8192 in tablespace APP_DATA
+DIAGNOSIS:
+1. Check how full the tablespace is:
+SQL> select tablespace_name, used_percent from dba_tablespace_usage_metrics where tablespace_name = 'APP_DATA';
+The tablespace APP_DATA is 97 percent used.
+2. Check the datafiles and autoextend:
+SQL> select file_name, bytes/1024/1024 mb, autoextensible from dba_data_files where tablespace_name = 'APP_DATA';
+ROOT CAUSE: The tablespace APP_DATA has no free space and the datafiles cannot autoextend. The table needs a new extent and Oracle cannot allocate it.
+FIX: Add a datafile to the tablespace:
+SQL> alter tablespace APP_DATA add datafile '+DATA' size 30g autoextend on next 1g maxsize 32767m;
+Then ask the application team to retry the insert.
+PREVENTION: Monitor used_percent and raise an alert at 85 percent. Review the growth trend of APP_DATA every month.
+
+INCIDENT: ASM diskgroup full
+ERROR: ORA-15041
+DATABASE: QASDB version 19.24 on host racnode1
+SYMPTOM: Adding a datafile fails. Datafiles in diskgroup RECO cannot autoextend.
+ALERT LOG:
+ORA-15041: diskgroup "RECO" space exhausted
+DIAGNOSIS:
+1. Check diskgroup space:
+SQL> select name, type, total_mb, free_mb, usable_file_mb from v$asm_diskgroup;
+Diskgroup RECO has 120 MB free and usable_file_mb is close to zero.
+2. The same check from the command line:
+$ asmcmd lsdg
+ROOT CAUSE: Diskgroup RECO is full. With normal redundancy every extent is mirrored, so usable_file_mb is the number that matters, not free_mb.
+FIX: Add a disk to the diskgroup and let ASM rebalance:
+SQL> alter diskgroup RECO add disk '/dev/mapper/asm_reco08' rebalance power 8;
+Monitor the rebalance:
+SQL> select operation, state, power, est_minutes from v$asm_operation;
+Space becomes available while the rebalance runs.
+PREVENTION: Alert on usable_file_mb, not only on free_mb. Plan capacity before the diskgroup passes 80 percent.
+
+INCIDENT: RAC node eviction
+ERROR: CRS-1607
+DATABASE: BILLDB version 23.26.1 on host racnode1
+SYMPTOM: The cluster evicted node racnode2. Services relocated to racnode1.
+ALERT LOG:
+CRS-1612: Network communication with node racnode2 (2) has been missing for 50% of the timeout interval.
+CRS-1610: Network communication with node racnode2 (2) has been missing for 90% of the timeout interval.
+CRS-1607: Node racnode2 is being evicted in cluster incarnation 412345678
+DIAGNOSIS:
+1. Read the ocssd trace on both nodes and compare the timestamps of the missed network heartbeats.
+Check the CSS timeout:
+$ crsctl get css misscount
+The misscount is 30 seconds.
+2. Check the private interconnect:
+$ oifcfg getif
+$ ping -I eth1 -c 5 racnode2-priv
+Check /var/log/messages for link down messages on the private interface. Check OSWatcher data for CPU and memory starvation at the time of the eviction.
+ROOT CAUSE: The private interconnect between the nodes failed. Node racnode2 missed the network heartbeat for longer than misscount, so CSS evicted it to protect the cluster from split brain.
+FIX: Repair the private network: check the NIC, the cable, the switch port and the bonding configuration. After the network is stable, start the clusterware on the evicted node:
+# crsctl start crs
+Then verify:
+$ crsctl check cluster -all
+$ crsctl stat res -t
+PREVENTION: Use redundant private interfaces. Monitor packet loss on the interconnect. Keep OSWatcher running so that evidence is available.
+
+INCIDENT: Snapshot too old
+ERROR: ORA-01555
+DATABASE: DWHPROD version 19.26 on host ora-prd-04
+SYMPTOM: The nightly export fails after running for 120 minutes. Short queries work fine.
+ALERT LOG:
+ORA-01555: snapshot too old: rollback segment number 12 with name "_SYSSMU12_3456$" too small
+DIAGNOSIS:
+1. Check undo retention:
+SQL> show parameter undo_retention
+undo_retention is 1800 seconds.
+2. Check the longest query and the tuned retention:
+SQL> select max(maxquerylen), max(tuned_undoretention) from v$undostat;
+The longest query ran 7200 seconds, which is longer than the undo retention.
+ROOT CAUSE: The query needs a read consistent image of blocks that were changed after the query started. The undo for those changes was already overwritten, so Oracle cannot rebuild the old image.
+FIX: Increase undo retention and make sure the undo tablespace can hold it:
+SQL> alter system set undo_retention = 9000 scope=both;
+SQL> alter tablespace UNDOTBS1 add datafile '+DATA' size 10g;
+Also tune the query so that it runs faster, and avoid heavy DML on STOCK_MOVES during the report.
+PREVENTION: Size the undo tablespace for the longest query. Schedule long reports outside the batch update window.
+
+INCIDENT: Shared pool memory exhausted
+ERROR: ORA-04031
+DATABASE: SALESDB version 19.24 on host dbhost12
+SYMPTOM: The application throws memory allocation errors during peak hours. Parsing is slow.
+ALERT LOG:
+ORA-04031: unable to allocate 4160 bytes of shared memory ("shared pool","unknown object","sga heap(1,0)","free memory")
+DIAGNOSIS:
+1. Check free memory in the shared pool:
+SQL> select pool, name, bytes/1024/1024 mb from v$sgastat where pool = 'shared pool' and name = 'free memory';
+2. Check for SQL that does not use bind variables:
+SQL> select force_matching_signature, count(*) from v$sql group by force_matching_signature having count(*) > 100 order by 2 desc;
+Thousands of similar statements differ only in literal values.
+ROOT CAUSE: The shared pool is too small and fragmented. Oracle could not find a contiguous chunk of free memory for the request.
+FIX: For immediate relief flush the shared pool, knowing that this causes hard parsing for a while:
+SQL> alter system flush shared_pool;
+Then increase the memory:
+SQL> alter system set sga_target = 24g scope=spfile;
+The permanent fix is to change the application to use bind variables.
+PREVENTION: Track hard parse rate in AWR. Work with developers so that SQL uses bind variables.
+
+INCIDENT: Tablespace full
+ERROR: ORA-01653
+DATABASE: BILLDB version 19.26 on host exa-db03
+SYMPTOM: The batch job loading HRMS.ORDERS stopped. New rows cannot be inserted.
+ALERT LOG:
+ORA-01653: unable to extend table HRMS.ORDERS by 8192 in tablespace INV_IDX
+DIAGNOSIS:
+1. Check how full the tablespace is:
+SQL> select tablespace_name, used_percent from dba_tablespace_usage_metrics where tablespace_name = 'INV_IDX';
+The tablespace INV_IDX is 99 percent used.
+2. Check the datafiles and autoextend:
+SQL> select file_name, bytes/1024/1024 mb, autoextensible from dba_data_files where tablespace_name = 'INV_IDX';
+ROOT CAUSE: Data growth filled tablespace INV_IDX. The datafiles reached their maximum size, so the segment cannot extend.
+FIX: Add a datafile to the tablespace:
+SQL> alter tablespace INV_IDX add datafile '+DATA' size 10g autoextend on next 1g maxsize 32767m;
+Then ask the application team to retry the insert.
+PREVENTION: Monitor used_percent and raise an alert at 85 percent. Review the growth trend of INV_IDX every month.
+
+INCIDENT: Data Guard standby lag
+ERROR: ORA-16853
+DATABASE: BILLDB version 19.21 on host blr-ora-02
+SYMPTOM: Monitoring reports that the standby apply lag is 45 minutes and growing.
+ALERT LOG:
+ORA-16853: apply lag has exceeded specified threshold
+DIAGNOSIS:
+1. Check the lag on the standby:
+SQL> select name, value, time_computed from v$dataguard_stats where name in ('transport lag', 'apply lag');
+2. Check the broker and the gap:
+DGMGRL> show configuration;
+SQL> select thread#, low_sequence#, high_sequence# from v$archive_gap;
+There is a gap starting at sequence 90455.
+SQL> select process, status, sequence# from v$managed_standby;
+The MRP process is waiting for the missing log.
+ROOT CAUSE: A network problem stopped redo transport for a while. The standby is missing archived logs, so the apply process waits for the gap to be resolved.
+FIX: Fix redo transport first and check log_archive_dest_2 on the primary. If recovery is stopped, start it on the standby:
+SQL> alter database recover managed standby database disconnect from session;
+If logs are missing, restore them on the primary so that they can be shipped, and the gap resolves automatically.
+PREVENTION: Alert on transport lag and apply lag separately. Check the broker status every day.
+
+INCIDENT: RAC node eviction
+ERROR: CRS-1607
+DATABASE: ERPDB version 19.24 on host racnode2
+SYMPTOM: Node racnode2 rebooted without warning. Instances on racnode2 went down and sessions failed over to racnode1.
+ALERT LOG:
+CRS-1612: Network communication with node racnode2 (2) has been missing for 50% of the timeout interval.
+CRS-1610: Network communication with node racnode2 (2) has been missing for 90% of the timeout interval.
+CRS-1607: Node racnode2 is being evicted in cluster incarnation 412345678
+DIAGNOSIS:
+1. Read the ocssd trace on both nodes and compare the timestamps of the missed network heartbeats.
+Check the CSS timeout:
+$ crsctl get css misscount
+The misscount is 30 seconds.
+2. Check the private interconnect:
+$ oifcfg getif
+$ ping -I eth1 -c 5 racnode2-priv
+Check /var/log/messages for link down messages on the private interface. Check OSWatcher data for CPU and memory starvation at the time of the eviction.
+ROOT CAUSE: The private interconnect between the nodes failed. Node racnode2 missed the network heartbeat for longer than misscount, so CSS evicted it to protect the cluster from split brain.
+FIX: Repair the private network: check the NIC, the cable, the switch port and the bonding configuration. After the network is stable, start the clusterware on the evicted node:
+# crsctl start crs
+Then verify:
+$ crsctl check cluster -all
+$ crsctl stat res -t
+PREVENTION: Use redundant private interfaces. Monitor packet loss on the interconnect. Keep OSWatcher running so that evidence is available.
+
+INCIDENT: Deadlock
+ERROR: ORA-00060
+DATABASE: MESPROD version 19.24 on host racnode1
+SYMPTOM: Two application jobs fail when they run at the same time. Each one works when it runs alone.
+ALERT LOG:
+ORA-00060: deadlock detected while waiting for resource
+The alert log points to a trace file that contains the deadlock graph.
+DIAGNOSIS:
+1. Open the trace file named in the alert log and read the deadlock graph. It shows two sessions, each holding a TX lock in exclusive mode and waiting for the lock held by the other.
+2. Check for foreign keys without an index:
+SQL> select table_name, constraint_name from dba_constraints where constraint_type = 'R' and owner = 'HRMS';
+ROOT CAUSE: Session one locked a row in INVOICES and then wanted a row in AUDIT_LOG. Session two locked the same rows in the opposite order. Each waits for the other, so Oracle detects the deadlock and rolls back one statement.
+FIX: Oracle already resolved the deadlock by rolling back one statement. The failed session must roll back and retry. The real fix is in the application: lock rows in the same order in every transaction, and create an index on unindexed foreign key columns.
+PREVENTION: Review the deadlock graph with the developers. Keep transactions short and lock rows in a consistent order.
+
+INCIDENT: Temp tablespace full
+ERROR: ORA-01652
+DATABASE: ERPDB version 23.26.1 on host racnode1
+SYMPTOM: A report from schema INV fails during a large sort. Other sessions also start failing.
+ALERT LOG:
+ORA-01652: unable to extend temp segment by 128 in tablespace TEMP
+DIAGNOSIS:
+1. Check temp space:
+SQL> select tablespace_name, tablespace_size/1024/1024 mb, free_space/1024/1024 free_mb from dba_temp_free_space;
+2. Find which session is using temp:
+SQL> select s.sid, s.username, u.segtype, u.blocks from v$tempseg_usage u, v$session s where u.session_addr = s.saddr order by u.blocks desc;
+One session is using most of the temp space for a hash join.
+ROOT CAUSE: The temp tablespace is too small for the workload. Several parallel queries were sorting at the same time.
+FIX: Add a tempfile for immediate relief:
+SQL> alter tablespace TEMP add tempfile '+DATA' size 10g;
+Then tune the SQL statement that uses the most temp space. Check the join conditions and the execution plan.
+PREVENTION: Monitor temp usage. Review SQL that uses large sorts. Consider a separate temp tablespace for batch users.
+
+INCIDENT: Shared pool memory exhausted
+ERROR: ORA-04031
+DATABASE: MESPROD version 19.24 on host ora-prd-04
+SYMPTOM: The application throws memory allocation errors during peak hours. Parsing is slow.
+ALERT LOG:
+ORA-04031: unable to allocate 4160 bytes of shared memory ("shared pool","unknown object","sga heap(1,0)","free memory")
+DIAGNOSIS:
+1. Check free memory in the shared pool:
+SQL> select pool, name, bytes/1024/1024 mb from v$sgastat where pool = 'shared pool' and name = 'free memory';
+2. Check for SQL that does not use bind variables:
+SQL> select force_matching_signature, count(*) from v$sql group by force_matching_signature having count(*) > 100 order by 2 desc;
+Thousands of similar statements differ only in literal values.
+ROOT CAUSE: The application builds SQL with literal values instead of bind variables. Every statement is hard parsed and stored separately, which fills and fragments the shared pool.
+FIX: For immediate relief flush the shared pool, knowing that this causes hard parsing for a while:
+SQL> alter system flush shared_pool;
+Then increase the memory:
+SQL> alter system set sga_target = 24g scope=spfile;
+The permanent fix is to change the application to use bind variables.
+PREVENTION: Track hard parse rate in AWR. Work with developers so that SQL uses bind variables.
+
+INCIDENT: Data Guard standby lag
+ERROR: ORA-16853
+DATABASE: MESPROD version 19.24 on host ora-prd-04
+SYMPTOM: The standby database is 180 minutes behind the primary. The broker shows a warning.
+ALERT LOG:
+ORA-16853: apply lag has exceeded specified threshold
+DIAGNOSIS:
+1. Check the lag on the standby:
+SQL> select name, value, time_computed from v$dataguard_stats where name in ('transport lag', 'apply lag');
+2. Check the broker and the gap:
+DGMGRL> show configuration;
+SQL> select thread#, low_sequence#, high_sequence# from v$archive_gap;
+There is a gap starting at sequence 90455.
+SQL> select process, status, sequence# from v$managed_standby;
+The MRP process is waiting for the missing log.
+ROOT CAUSE: The managed recovery process stopped after an error and was not restarted. Redo is arriving but nobody applies it, so the apply lag grows.
+FIX: Fix redo transport first and check log_archive_dest_2 on the primary. If recovery is stopped, start it on the standby:
+SQL> alter database recover managed standby database disconnect from session;
+If logs are missing, restore them on the primary so that they can be shipped, and the gap resolves automatically.
+PREVENTION: Alert on transport lag and apply lag separately. Check the broker status every day.
+
+INCIDENT: RAC node eviction
+ERROR: CRS-1607
+DATABASE: CRMPRD version 19.24 on host racnode1
+SYMPTOM: The cluster evicted node racnode1. Services relocated to racnode2.
+ALERT LOG:
+CRS-1612: Network communication with node racnode1 (2) has been missing for 50% of the timeout interval.
+CRS-1610: Network communication with node racnode1 (2) has been missing for 90% of the timeout interval.
+CRS-1607: Node racnode1 is being evicted in cluster incarnation 412345678
+DIAGNOSIS:
+1. Read the ocssd trace on both nodes and compare the timestamps of the missed network heartbeats.
+Check the CSS timeout:
+$ crsctl get css misscount
+The misscount is 30 seconds.
+2. Check the private interconnect:
+$ oifcfg getif
+$ ping -I eth1 -c 5 racnode2-priv
+Check /var/log/messages for link down messages on the private interface. Check OSWatcher data for CPU and memory starvation at the time of the eviction.
+ROOT CAUSE: Node racnode1 was starved of CPU and memory, so the ocssd process could not send the network heartbeat in time. After 30 seconds the other node evicted it.
+FIX: Repair the private network: check the NIC, the cable, the switch port and the bonding configuration. After the network is stable, start the clusterware on the evicted node:
+# crsctl start crs
+Then verify:
+$ crsctl check cluster -all
+$ crsctl stat res -t
+PREVENTION: Use redundant private interfaces. Monitor packet loss on the interconnect. Keep OSWatcher running so that evidence is available.
+
+INCIDENT: ASM diskgroup full
+ERROR: ORA-15041
+DATABASE: DWHPROD version 19.24 on host dbhost07
+SYMPTOM: Adding a datafile fails. Datafiles in diskgroup FRA cannot autoextend.
+ALERT LOG:
+ORA-15041: diskgroup "FRA" space exhausted
+DIAGNOSIS:
+1. Check diskgroup space:
+SQL> select name, type, total_mb, free_mb, usable_file_mb from v$asm_diskgroup;
+Diskgroup FRA has 120 MB free and usable_file_mb is close to zero.
+2. The same check from the command line:
+$ asmcmd lsdg
+ROOT CAUSE: Diskgroup FRA is full. With normal redundancy every extent is mirrored, so usable_file_mb is the number that matters, not free_mb.
+FIX: Add a disk to the diskgroup and let ASM rebalance:
+SQL> alter diskgroup FRA add disk '/dev/mapper/asm_fra06' rebalance power 8;
+Monitor the rebalance:
+SQL> select operation, state, power, est_minutes from v$asm_operation;
+Space becomes available while the rebalance runs.
+PREVENTION: Alert on usable_file_mb, not only on free_mb. Plan capacity before the diskgroup passes 80 percent.
+
+INCIDENT: Tablespace full
+ERROR: ORA-01653
+DATABASE: DWHPROD version 23.26.1 on host ora-prd-04
+SYMPTOM: Application inserts into INV.AUDIT_LOG are failing. Users report that saving a record returns an error.
+ALERT LOG:
+ORA-01653: unable to extend table INV.AUDIT_LOG by 8192 in tablespace USERS
+DIAGNOSIS:
+1. Check how full the tablespace is:
+SQL> select tablespace_name, used_percent from dba_tablespace_usage_metrics where tablespace_name = 'USERS';
+The tablespace USERS is 98 percent used.
+2. Check the datafiles and autoextend:
+SQL> select file_name, bytes/1024/1024 mb, autoextensible from dba_data_files where tablespace_name = 'USERS';
+ROOT CAUSE: The tablespace USERS has no free space and the datafiles cannot autoextend. The table needs a new extent and Oracle cannot allocate it.
+FIX: Add a datafile to the tablespace:
+SQL> alter tablespace USERS add datafile '+DATA' size 5g autoextend on next 1g maxsize 32767m;
+Then ask the application team to retry the insert.
+PREVENTION: Monitor used_percent and raise an alert at 85 percent. Review the growth trend of USERS every month.
+
+INCIDENT: Blocking session, row lock contention
+ERROR: enq: TX - row lock contention
+DATABASE: CRMPRD version 19.24 on host racnode2
+SYMPTOM: Updates on AUDIT_LOG are stuck. Active sessions keep increasing.
+ALERT LOG:
+No ORA error in the alert log. Sessions are waiting on event enq: TX - row lock contention.
+DIAGNOSIS:
+1. Find the blocker:
+SQL> select sid, serial#, blocking_session, event, seconds_in_wait from v$session where blocking_session is not null;
+Several sessions are blocked by session 512 for 2400 seconds.
+2. Check what the blocker is doing:
+SQL> select sid, serial#, status, sql_id, last_call_et from v$session where sid = 512;
+The blocking session is INACTIVE. It updated rows and never committed.
+ROOT CAUSE: A session updated rows and did not commit or roll back. Other sessions that want the same rows must wait until the lock is released.
+FIX: Ask the owner of the blocking session to commit or roll back. If the owner cannot be reached, kill the blocker:
+SQL> alter system kill session '512,5521' immediate;
+The waiting sessions continue as soon as the lock is released.
+PREVENTION: Keep transactions short. Applications must commit promptly. Set an idle timeout for sessions that hold locks.
+
+INCIDENT: Shared pool memory exhausted
+ERROR: ORA-04031
+DATABASE: INVPROD version 19.26 on host dbhost07
+SYMPTOM: Sessions fail at random with a shared memory error. New logons are sometimes rejected.
+ALERT LOG:
+ORA-04031: unable to allocate 65560 bytes of shared memory ("shared pool","unknown object","sga heap(1,0)","free memory")
+DIAGNOSIS:
+1. Check free memory in the shared pool:
+SQL> select pool, name, bytes/1024/1024 mb from v$sgastat where pool = 'shared pool' and name = 'free memory';
+2. Check for SQL that does not use bind variables:
+SQL> select force_matching_signature, count(*) from v$sql group by force_matching_signature having count(*) > 100 order by 2 desc;
+Thousands of similar statements differ only in literal values.
+ROOT CAUSE: The shared pool is too small and fragmented. Oracle could not find a contiguous chunk of free memory for the request.
+FIX: For immediate relief flush the shared pool, knowing that this causes hard parsing for a while:
+SQL> alter system flush shared_pool;
+Then increase the memory:
+SQL> alter system set sga_target = 24g scope=spfile;
+The permanent fix is to change the application to use bind variables.
+PREVENTION: Track hard parse rate in AWR. Work with developers so that SQL uses bind variables.
+
+INCIDENT: Tablespace full
+ERROR: ORA-01653
+DATABASE: DWHPROD version 19.21 on host dbhost12
+SYMPTOM: Application inserts into INV.AUDIT_LOG are failing. Users report that saving a record returns an error.
+ALERT LOG:
+ORA-01653: unable to extend table INV.AUDIT_LOG by 8192 in tablespace FIN_DATA
+DIAGNOSIS:
+1. Check how full the tablespace is:
+SQL> select tablespace_name, used_percent from dba_tablespace_usage_metrics where tablespace_name = 'FIN_DATA';
+The tablespace FIN_DATA is 99 percent used.
+2. Check the datafiles and autoextend:
+SQL> select file_name, bytes/1024/1024 mb, autoextensible from dba_data_files where tablespace_name = 'FIN_DATA';
+ROOT CAUSE: Data growth filled tablespace FIN_DATA. The datafiles reached their maximum size, so the segment cannot extend.
+FIX: Add a datafile to the tablespace:
+SQL> alter tablespace FIN_DATA add datafile '+DATA' size 20g autoextend on next 1g maxsize 32767m;
+Then ask the application team to retry the insert.
+PREVENTION: Monitor used_percent and raise an alert at 85 percent. Review the growth trend of FIN_DATA every month.
+
+INCIDENT: Blocking session, row lock contention
+ERROR: enq: TX - row lock contention
+DATABASE: ERPDB version 23.26.1 on host blr-ora-01
+SYMPTOM: Users say the screen hangs when they update ORDERS. No error is shown, the session just waits.
+ALERT LOG:
+No ORA error in the alert log. Sessions are waiting on event enq: TX - row lock contention.
+DIAGNOSIS:
+1. Find the blocker:
+SQL> select sid, serial#, blocking_session, event, seconds_in_wait from v$session where blocking_session is not null;
+Several sessions are blocked by session 733 for 1800 seconds.
+2. Check what the blocker is doing:
+SQL> select sid, serial#, status, sql_id, last_call_et from v$session where sid = 733;
+The blocking session is INACTIVE. It updated rows and never committed.
+ROOT CAUSE: A user ran an update from a SQL tool and left the transaction open. The row locks are held until commit.
+FIX: Ask the owner of the blocking session to commit or roll back. If the owner cannot be reached, kill the blocker:
+SQL> alter system kill session '733,45120' immediate;
+The waiting sessions continue as soon as the lock is released.
+PREVENTION: Keep transactions short. Applications must commit promptly. Set an idle timeout for sessions that hold locks.
+
+INCIDENT: ASM diskgroup full
+ERROR: ORA-15041
+DATABASE: CRMPRD version 19.21 on host ora-prd-04
+SYMPTOM: Backups and datafile extensions fail because diskgroup DATA01 has no space.
+ALERT LOG:
+ORA-15041: diskgroup "DATA01" space exhausted
+DIAGNOSIS:
+1. Check diskgroup space:
+SQL> select name, type, total_mb, free_mb, usable_file_mb from v$asm_diskgroup;
+Diskgroup DATA01 has 120 MB free and usable_file_mb is close to zero.
+2. The same check from the command line:
+$ asmcmd lsdg
+ROOT CAUSE: Database growth consumed diskgroup DATA01. No new extents can be allocated for any file in the diskgroup.
+FIX: Add a disk to the diskgroup and let ASM rebalance:
+SQL> alter diskgroup DATA01 add disk '/dev/mapper/asm_data0107' rebalance power 8;
+Monitor the rebalance:
+SQL> select operation, state, power, est_minutes from v$asm_operation;
+Space becomes available while the rebalance runs.
+PREVENTION: Alert on usable_file_mb, not only on free_mb. Plan capacity before the diskgroup passes 80 percent.
+
+INCIDENT: Shared pool memory exhausted
+ERROR: ORA-04031
+DATABASE: PRODFIN version 23.26.1 on host dbhost12
+SYMPTOM: The application throws memory allocation errors during peak hours. Parsing is slow.
+ALERT LOG:
+ORA-04031: unable to allocate 32 bytes of shared memory ("shared pool","unknown object","sga heap(1,0)","free memory")
+DIAGNOSIS:
+1. Check free memory in the shared pool:
+SQL> select pool, name, bytes/1024/1024 mb from v$sgastat where pool = 'shared pool' and name = 'free memory';
+2. Check for SQL that does not use bind variables:
+SQL> select force_matching_signature, count(*) from v$sql group by force_matching_signature having count(*) > 100 order by 2 desc;
+Thousands of similar statements differ only in literal values.
+ROOT CAUSE: The shared pool is too small and fragmented. Oracle could not find a contiguous chunk of free memory for the request.
+FIX: For immediate relief flush the shared pool, knowing that this causes hard parsing for a while:
+SQL> alter system flush shared_pool;
+Then increase the memory:
+SQL> alter system set sga_target = 24g scope=spfile;
+The permanent fix is to change the application to use bind variables.
+PREVENTION: Track hard parse rate in AWR. Work with developers so that SQL uses bind variables.
+
+INCIDENT: Deadlock
+ERROR: ORA-00060
+DATABASE: PRODFIN version 19.21 on host ora-prd-04
+SYMPTOM: A batch program fails from time to time with a deadlock error on AUDIT_LOG.
+ALERT LOG:
+ORA-00060: deadlock detected while waiting for resource
+The alert log points to a trace file that contains the deadlock graph.
+DIAGNOSIS:
+1. Open the trace file named in the alert log and read the deadlock graph. It shows two sessions, each holding a TX lock in exclusive mode and waiting for the lock held by the other.
+2. Check for foreign keys without an index:
+SQL> select table_name, constraint_name from dba_constraints where constraint_type = 'R' and owner = 'INV';
+ROOT CAUSE: The application locks rows in a different order in two code paths. A deadlock is an application design problem, not a database bug.
+FIX: Oracle already resolved the deadlock by rolling back one statement. The failed session must roll back and retry. The real fix is in the application: lock rows in the same order in every transaction, and create an index on unindexed foreign key columns.
+PREVENTION: Review the deadlock graph with the developers. Keep transactions short and lock rows in a consistent order.
+
+INCIDENT: Snapshot too old
+ERROR: ORA-01555
+DATABASE: INVPROD version 19.24 on host blr-ora-02
+SYMPTOM: The nightly export fails after running for 240 minutes. Short queries work fine.
+ALERT LOG:
+ORA-01555: snapshot too old: rollback segment number 12 with name "_SYSSMU12_3456$" too small
+DIAGNOSIS:
+1. Check undo retention:
+SQL> show parameter undo_retention
+undo_retention is 900 seconds.
+2. Check the longest query and the tuned retention:
+SQL> select max(maxquerylen), max(tuned_undoretention) from v$undostat;
+The longest query ran 14400 seconds, which is longer than the undo retention.
+ROOT CAUSE: The query needs a read consistent image of blocks that were changed after the query started. The undo for those changes was already overwritten, so Oracle cannot rebuild the old image.
+FIX: Increase undo retention and make sure the undo tablespace can hold it:
+SQL> alter system set undo_retention = 16200 scope=both;
+SQL> alter tablespace UNDOTBS1 add datafile '+DATA' size 10g;
+Also tune the query so that it runs faster, and avoid heavy DML on STOCK_MOVES during the report.
+PREVENTION: Size the undo tablespace for the longest query. Schedule long reports outside the batch update window.
+
+INCIDENT: Snapshot too old
+ERROR: ORA-01555
+DATABASE: LOGIDB version 19.24 on host ora-prd-04
+SYMPTOM: The nightly export fails after running for 120 minutes. Short queries work fine.
+ALERT LOG:
+ORA-01555: snapshot too old: rollback segment number 12 with name "_SYSSMU12_3456$" too small
+DIAGNOSIS:
+1. Check undo retention:
+SQL> show parameter undo_retention
+undo_retention is 900 seconds.
+2. Check the longest query and the tuned retention:
+SQL> select max(maxquerylen), max(tuned_undoretention) from v$undostat;
+The longest query ran 7200 seconds, which is longer than the undo retention.
+ROOT CAUSE: The query needs a read consistent image of blocks that were changed after the query started. The undo for those changes was already overwritten, so Oracle cannot rebuild the old image.
+FIX: Increase undo retention and make sure the undo tablespace can hold it:
+SQL> alter system set undo_retention = 9000 scope=both;
+SQL> alter tablespace UNDOTBS1 add datafile '+DATA' size 10g;
+Also tune the query so that it runs faster, and avoid heavy DML on INVOICES during the report.
+PREVENTION: Size the undo tablespace for the longest query. Schedule long reports outside the batch update window.
+
+INCIDENT: Snapshot too old
+ERROR: ORA-01555
+DATABASE: CRMPRD version 19.26 on host blr-ora-01
+SYMPTOM: A long running report on SHIPMENTS fails after 180 minutes.
+ALERT LOG:
+ORA-01555: snapshot too old: rollback segment number 12 with name "_SYSSMU12_3456$" too small
+DIAGNOSIS:
+1. Check undo retention:
+SQL> show parameter undo_retention
+undo_retention is 1800 seconds.
+2. Check the longest query and the tuned retention:
+SQL> select max(maxquerylen), max(tuned_undoretention) from v$undostat;
+The longest query ran 10800 seconds, which is longer than the undo retention.
+ROOT CAUSE: Undo data needed for read consistency was overwritten before the long query finished. The undo tablespace is too small to keep undo for the full query time.
+FIX: Increase undo retention and make sure the undo tablespace can hold it:
+SQL> alter system set undo_retention = 12600 scope=both;
+SQL> alter tablespace UNDOTBS1 add datafile '+DATA' size 10g;
+Also tune the query so that it runs faster, and avoid heavy DML on SHIPMENTS during the report.
+PREVENTION: Size the undo tablespace for the longest query. Schedule long reports outside the batch update window.
+
+INCIDENT: ASM diskgroup full
+ERROR: ORA-15041
+DATABASE: QASDB version 19.24 on host dbhost07
+SYMPTOM: Adding a datafile fails. Datafiles in diskgroup DATA01 cannot autoextend.
+ALERT LOG:
+ORA-15041: diskgroup "DATA01" space exhausted
+DIAGNOSIS:
+1. Check diskgroup space:
+SQL> select name, type, total_mb, free_mb, usable_file_mb from v$asm_diskgroup;
+Diskgroup DATA01 has 512 MB free and usable_file_mb is close to zero.
+2. The same check from the command line:
+$ asmcmd lsdg
+ROOT CAUSE: Diskgroup DATA01 is full. With normal redundancy every extent is mirrored, so usable_file_mb is the number that matters, not free_mb.
+FIX: Add a disk to the diskgroup and let ASM rebalance:
+SQL> alter diskgroup DATA01 add disk '/dev/mapper/asm_data0108' rebalance power 8;
+Monitor the rebalance:
+SQL> select operation, state, power, est_minutes from v$asm_operation;
+Space becomes available while the rebalance runs.
+PREVENTION: Alert on usable_file_mb, not only on free_mb. Plan capacity before the diskgroup passes 80 percent.
+
+INCIDENT: Blocking session, row lock contention
+ERROR: enq: TX - row lock contention
+DATABASE: INVPROD version 19.24 on host dbhost12
+SYMPTOM: Updates on PAYSLIPS are stuck. Active sessions keep increasing.
+ALERT LOG:
+No ORA error in the alert log. Sessions are waiting on event enq: TX - row lock contention.
+DIAGNOSIS:
+1. Find the blocker:
+SQL> select sid, serial#, blocking_session, event, seconds_in_wait from v$session where blocking_session is not null;
+Several sessions are blocked by session 733 for 2400 seconds.
+2. Check what the blocker is doing:
+SQL> select sid, serial#, status, sql_id, last_call_et from v$session where sid = 733;
+The blocking session is INACTIVE. It updated rows and never committed.
+ROOT CAUSE: A user ran an update from a SQL tool and left the transaction open. The row locks are held until commit.
+FIX: Ask the owner of the blocking session to commit or roll back. If the owner cannot be reached, kill the blocker:
+SQL> alter system kill session '733,5521' immediate;
+The waiting sessions continue as soon as the lock is released.
+PREVENTION: Keep transactions short. Applications must commit promptly. Set an idle timeout for sessions that hold locks.
+
+INCIDENT: Blocking session, row lock contention
+ERROR: enq: TX - row lock contention
+DATABASE: INVPROD version 19.21 on host ora-prd-04
+SYMPTOM: Updates on STOCK_MOVES are stuck. Active sessions keep increasing.
+ALERT LOG:
+No ORA error in the alert log. Sessions are waiting on event enq: TX - row lock contention.
+DIAGNOSIS:
+1. Find the blocker:
+SQL> select sid, serial#, blocking_session, event, seconds_in_wait from v$session where blocking_session is not null;
+Several sessions are blocked by session 214 for 600 seconds.
+2. Check what the blocker is doing:
+SQL> select sid, serial#, status, sql_id, last_call_et from v$session where sid = 214;
+The blocking session is INACTIVE. It updated rows and never committed.
+ROOT CAUSE: A session updated rows and did not commit or roll back. Other sessions that want the same rows must wait until the lock is released.
+FIX: Ask the owner of the blocking session to commit or roll back. If the owner cannot be reached, kill the blocker:
+SQL> alter system kill session '214,5521' immediate;
+The waiting sessions continue as soon as the lock is released.
+PREVENTION: Keep transactions short. Applications must commit promptly. Set an idle timeout for sessions that hold locks.
+
+INCIDENT: Temp tablespace full
+ERROR: ORA-01652
+DATABASE: DWHPROD version 23.26.1 on host blr-ora-01
+SYMPTOM: A report from schema SALES fails during a large sort. Other sessions also start failing.
+ALERT LOG:
+ORA-01652: unable to extend temp segment by 128 in tablespace TEMP
+DIAGNOSIS:
+1. Check temp space:
+SQL> select tablespace_name, tablespace_size/1024/1024 mb, free_space/1024/1024 free_mb from dba_temp_free_space;
+2. Find which session is using temp:
+SQL> select s.sid, s.username, u.segtype, u.blocks from v$tempseg_usage u, v$session s where u.session_addr = s.saddr order by u.blocks desc;
+One session is using most of the temp space for a hash join.
+ROOT CAUSE: The temp tablespace is too small for the workload. Several parallel queries were sorting at the same time.
+FIX: Add a tempfile for immediate relief:
+SQL> alter tablespace TEMP add tempfile '+DATA' size 30g;
+Then tune the SQL statement that uses the most temp space. Check the join conditions and the execution plan.
+PREVENTION: Monitor temp usage. Review SQL that uses large sorts. Consider a separate temp tablespace for batch users.
+
+INCIDENT: Snapshot too old
+ERROR: ORA-01555
+DATABASE: PRODFIN version 19.21 on host exa-db03
+SYMPTOM: The nightly export fails after running for 180 minutes. Short queries work fine.
+ALERT LOG:
+ORA-01555: snapshot too old: rollback segment number 12 with name "_SYSSMU12_3456$" too small
+DIAGNOSIS:
+1. Check undo retention:
+SQL> show parameter undo_retention
+undo_retention is 3600 seconds.
+2. Check the longest query and the tuned retention:
+SQL> select max(maxquerylen), max(tuned_undoretention) from v$undostat;
+The longest query ran 10800 seconds, which is longer than the undo retention.
+ROOT CAUSE: Undo data needed for read consistency was overwritten before the long query finished. The undo tablespace is too small to keep undo for the full query time.
+FIX: Increase undo retention and make sure the undo tablespace can hold it:
+SQL> alter system set undo_retention = 12600 scope=both;
+SQL> alter tablespace UNDOTBS1 add datafile '+DATA' size 10g;
+Also tune the query so that it runs faster, and avoid heavy DML on PAYSLIPS during the report.
+PREVENTION: Size the undo tablespace for the longest query. Schedule long reports outside the batch update window.
+
+INCIDENT: Data Guard standby lag
+ERROR: ORA-16853
+DATABASE: CRMPRD version 19.21 on host ora-prd-04
+SYMPTOM: Monitoring reports that the standby apply lag is 90 minutes and growing.
+ALERT LOG:
+ORA-16853: apply lag has exceeded specified threshold
+DIAGNOSIS:
+1. Check the lag on the standby:
+SQL> select name, value, time_computed from v$dataguard_stats where name in ('transport lag', 'apply lag');
+2. Check the broker and the gap:
+DGMGRL> show configuration;
+SQL> select thread#, low_sequence#, high_sequence# from v$archive_gap;
+There is a gap starting at sequence 88211.
+SQL> select process, status, sequence# from v$managed_standby;
+The MRP process is waiting for the missing log.
+ROOT CAUSE: A network problem stopped redo transport for a while. The standby is missing archived logs, so the apply process waits for the gap to be resolved.
+FIX: Fix redo transport first and check log_archive_dest_2 on the primary. If recovery is stopped, start it on the standby:
+SQL> alter database recover managed standby database disconnect from session;
+If logs are missing, restore them on the primary so that they can be shipped, and the gap resolves automatically.
+PREVENTION: Alert on transport lag and apply lag separately. Check the broker status every day.
+
+INCIDENT: Blocking session, row lock contention
+ERROR: enq: TX - row lock contention
+DATABASE: DWHPROD version 19.24 on host blr-ora-02
+SYMPTOM: Updates on SHIPMENTS are stuck. Active sessions keep increasing.
+ALERT LOG:
+No ORA error in the alert log. Sessions are waiting on event enq: TX - row lock contention.
+DIAGNOSIS:
+1. Find the blocker:
+SQL> select sid, serial#, blocking_session, event, seconds_in_wait from v$session where blocking_session is not null;
+Several sessions are blocked by session 388 for 1800 seconds.
+2. Check what the blocker is doing:
+SQL> select sid, serial#, status, sql_id, last_call_et from v$session where sid = 388;
+The blocking session is INACTIVE. It updated rows and never committed.
+ROOT CAUSE: A session updated rows and did not commit or roll back. Other sessions that want the same rows must wait until the lock is released.
+FIX: Ask the owner of the blocking session to commit or roll back. If the owner cannot be reached, kill the blocker:
+SQL> alter system kill session '388,45120' immediate;
+The waiting sessions continue as soon as the lock is released.
+PREVENTION: Keep transactions short. Applications must commit promptly. Set an idle timeout for sessions that hold locks.
+
+INCIDENT: Deadlock
+ERROR: ORA-00060
+DATABASE: SALESDB version 19.24 on host dbhost12
+SYMPTOM: Two application jobs fail when they run at the same time. Each one works when it runs alone.
+ALERT LOG:
+ORA-00060: deadlock detected while waiting for resource
+The alert log points to a trace file that contains the deadlock graph.
+DIAGNOSIS:
+1. Open the trace file named in the alert log and read the deadlock graph. It shows two sessions, each holding a TX lock in exclusive mode and waiting for the lock held by the other.
+2. Check for foreign keys without an index:
+SQL> select table_name, constraint_name from dba_constraints where constraint_type = 'R' and owner = 'HRMS';
+ROOT CAUSE: The application locks rows in a different order in two code paths. A deadlock is an application design problem, not a database bug.
+FIX: Oracle already resolved the deadlock by rolling back one statement. The failed session must roll back and retry. The real fix is in the application: lock rows in the same order in every transaction, and create an index on unindexed foreign key columns.
+PREVENTION: Review the deadlock graph with the developers. Keep transactions short and lock rows in a consistent order.
+
+INCIDENT: Archiver stuck, recovery area full
+ERROR: ORA-00257
+DATABASE: PRODFIN version 23.26.1 on host dbhost07
+SYMPTOM: All application sessions hang. New connections fail with an archiver error. Only SYSDBA can connect.
+ALERT LOG:
+ORA-00257: Archiver error. Connect AS SYSDBA only until resolved.
+ORA-19809: limit exceeded for recovery files
+ORA-19815: WARNING: db_recovery_file_dest_size of 100G is 100.00% used
+DIAGNOSIS:
+1. Check the fast recovery area usage:
+SQL> select file_type, percent_space_used, percent_space_reclaimable from v$recovery_area_usage;
+ARCHIVED LOG is using almost all the space and nothing is reclaimable.
+2. Check the size limit:
+SQL> show parameter db_recovery_file_dest_size
+ROOT CAUSE: The archive log backup job failed for two days. Archived logs were not deleted, the recovery area filled up, and the archiver process is stuck.
+FIX: Free space by backing up and deleting archived logs:
+RMAN> backup archivelog all delete input;
+If you need space immediately, increase the limit:
+SQL> alter system set db_recovery_file_dest_size = 200g scope=both;
+The archiver resumes automatically and sessions continue.
+PREVENTION: Monitor v$recovery_area_usage and alert at 80 percent. Make sure the archive log backup job runs and reports failures.
+
+INCIDENT: ASM diskgroup full
+ERROR: ORA-15041
+DATABASE: BILLDB version 19.26 on host blr-ora-02
+SYMPTOM: Backups and datafile extensions fail because diskgroup DATA has no space.
+ALERT LOG:
+ORA-15041: diskgroup "DATA" space exhausted
+DIAGNOSIS:
+1. Check diskgroup space:
+SQL> select name, type, total_mb, free_mb, usable_file_mb from v$asm_diskgroup;
+Diskgroup DATA has 512 MB free and usable_file_mb is close to zero.
+2. The same check from the command line:
+$ asmcmd lsdg
+ROOT CAUSE: Diskgroup DATA is full. With normal redundancy every extent is mirrored, so usable_file_mb is the number that matters, not free_mb.
+FIX: Add a disk to the diskgroup and let ASM rebalance:
+SQL> alter diskgroup DATA add disk '/dev/mapper/asm_data06' rebalance power 8;
+Monitor the rebalance:
+SQL> select operation, state, power, est_minutes from v$asm_operation;
+Space becomes available while the rebalance runs.
+PREVENTION: Alert on usable_file_mb, not only on free_mb. Plan capacity before the diskgroup passes 80 percent.
+
+INCIDENT: RAC node eviction
+ERROR: CRS-1607
+DATABASE: SALESDB version 19.21 on host exa-db03
+SYMPTOM: Node racnode2 rebooted without warning. Instances on racnode2 went down and sessions failed over to racnode1.
+ALERT LOG:
+CRS-1612: Network communication with node racnode2 (2) has been missing for 50% of the timeout interval.
+CRS-1610: Network communication with node racnode2 (2) has been missing for 90% of the timeout interval.
+CRS-1607: Node racnode2 is being evicted in cluster incarnation 412345678
+DIAGNOSIS:
+1. Read the ocssd trace on both nodes and compare the timestamps of the missed network heartbeats.
+Check the CSS timeout:
+$ crsctl get css misscount
+The misscount is 30 seconds.
+2. Check the private interconnect:
+$ oifcfg getif
+$ ping -I eth1 -c 5 racnode2-priv
+Check /var/log/messages for link down messages on the private interface. Check OSWatcher data for CPU and memory starvation at the time of the eviction.
+ROOT CAUSE: The private interconnect between the nodes failed. Node racnode2 missed the network heartbeat for longer than misscount, so CSS evicted it to protect the cluster from split brain.
+FIX: Repair the private network: check the NIC, the cable, the switch port and the bonding configuration. After the network is stable, start the clusterware on the evicted node:
+# crsctl start crs
+Then verify:
+$ crsctl check cluster -all
+$ crsctl stat res -t
+PREVENTION: Use redundant private interfaces. Monitor packet loss on the interconnect. Keep OSWatcher running so that evidence is available.
+
+INCIDENT: Tablespace full
+ERROR: ORA-01653
+DATABASE: DWHPROD version 19.24 on host dbhost07
+SYMPTOM: The batch job loading APPUSER.AUDIT_LOG stopped. New rows cannot be inserted.
+ALERT LOG:
+ORA-01653: unable to extend table APPUSER.AUDIT_LOG by 8192 in tablespace HR_DATA
+DIAGNOSIS:
+1. Check how full the tablespace is:
+SQL> select tablespace_name, used_percent from dba_tablespace_usage_metrics where tablespace_name = 'HR_DATA';
+The tablespace HR_DATA is 97 percent used.
+2. Check the datafiles and autoextend:
+SQL> select file_name, bytes/1024/1024 mb, autoextensible from dba_data_files where tablespace_name = 'HR_DATA';
+ROOT CAUSE: Data growth filled tablespace HR_DATA. The datafiles reached their maximum size, so the segment cannot extend.
+FIX: Add a datafile to the tablespace:
+SQL> alter tablespace HR_DATA add datafile '+DATA' size 10g autoextend on next 1g maxsize 32767m;
+Then ask the application team to retry the insert.
+PREVENTION: Monitor used_percent and raise an alert at 85 percent. Review the growth trend of HR_DATA every month.
+
+INCIDENT: Tablespace full
+ERROR: ORA-01653
+DATABASE: ERPDB version 23.26.1 on host blr-ora-01
+SYMPTOM: Application inserts into HRMS.STOCK_MOVES are failing. Users report that saving a record returns an error.
+ALERT LOG:
+ORA-01653: unable to extend table HRMS.STOCK_MOVES by 8192 in tablespace FIN_DATA
+DIAGNOSIS:
+1. Check how full the tablespace is:
+SQL> select tablespace_name, used_percent from dba_tablespace_usage_metrics where tablespace_name = 'FIN_DATA';
+The tablespace FIN_DATA is 100 percent used.
+2. Check the datafiles and autoextend:
+SQL> select file_name, bytes/1024/1024 mb, autoextensible from dba_data_files where tablespace_name = 'FIN_DATA';
+ROOT CAUSE: The tablespace FIN_DATA has no free space and the datafiles cannot autoextend. The table needs a new extent and Oracle cannot allocate it.
+FIX: Add a datafile to the tablespace:
+SQL> alter tablespace FIN_DATA add datafile '+DATA' size 10g autoextend on next 1g maxsize 32767m;
+Then ask the application team to retry the insert.
+PREVENTION: Monitor used_percent and raise an alert at 85 percent. Review the growth trend of FIN_DATA every month.
+
+INCIDENT: Temp tablespace full
+ERROR: ORA-01652
+DATABASE: QASDB version 23.26.1 on host exa-db03
+SYMPTOM: Queries with hash joins and order by fail for user APPUSER.
+ALERT LOG:
+ORA-01652: unable to extend temp segment by 128 in tablespace TEMP
+DIAGNOSIS:
+1. Check temp space:
+SQL> select tablespace_name, tablespace_size/1024/1024 mb, free_space/1024/1024 free_mb from dba_temp_free_space;
+2. Find which session is using temp:
+SQL> select s.sid, s.username, u.segtype, u.blocks from v$tempseg_usage u, v$session s where u.session_addr = s.saddr order by u.blocks desc;
+One session is using most of the temp space for a hash join.
+ROOT CAUSE: The temp tablespace is too small for the workload. Several parallel queries were sorting at the same time.
+FIX: Add a tempfile for immediate relief:
+SQL> alter tablespace TEMP add tempfile '+DATA' size 10g;
+Then tune the SQL statement that uses the most temp space. Check the join conditions and the execution plan.
+PREVENTION: Monitor temp usage. Review SQL that uses large sorts. Consider a separate temp tablespace for batch users.
+
+INCIDENT: Temp tablespace full
+ERROR: ORA-01652
+DATABASE: PRODFIN version 19.24 on host exa-db03
+SYMPTOM: Queries with hash joins and order by fail for user HRMS.
+ALERT LOG:
+ORA-01652: unable to extend temp segment by 128 in tablespace TEMP
+DIAGNOSIS:
+1. Check temp space:
+SQL> select tablespace_name, tablespace_size/1024/1024 mb, free_space/1024/1024 free_mb from dba_temp_free_space;
+2. Find which session is using temp:
+SQL> select s.sid, s.username, u.segtype, u.blocks from v$tempseg_usage u, v$session s where u.session_addr = s.saddr order by u.blocks desc;
+One session is using most of the temp space for a hash join.
+ROOT CAUSE: One SQL statement is sorting or hash joining far more rows than expected and consumed all temp space. A missing join condition or a bad execution plan is the usual reason.
+FIX: Add a tempfile for immediate relief:
+SQL> alter tablespace TEMP add tempfile '+DATA' size 10g;
+Then tune the SQL statement that uses the most temp space. Check the join conditions and the execution plan.
+PREVENTION: Monitor temp usage. Review SQL that uses large sorts. Consider a separate temp tablespace for batch users.
+
+INCIDENT: ASM diskgroup full
+ERROR: ORA-15041
+DATABASE: PAYPRD version 19.24 on host racnode2
+SYMPTOM: Adding a datafile fails. Datafiles in diskgroup RECO cannot autoextend.
+ALERT LOG:
+ORA-15041: diskgroup "RECO" space exhausted
+DIAGNOSIS:
+1. Check diskgroup space:
+SQL> select name, type, total_mb, free_mb, usable_file_mb from v$asm_diskgroup;
+Diskgroup RECO has 512 MB free and usable_file_mb is close to zero.
+2. The same check from the command line:
+$ asmcmd lsdg
+ROOT CAUSE: Diskgroup RECO is full. With normal redundancy every extent is mirrored, so usable_file_mb is the number that matters, not free_mb.
+FIX: Add a disk to the diskgroup and let ASM rebalance:
+SQL> alter diskgroup RECO add disk '/dev/mapper/asm_reco08' rebalance power 8;
+Monitor the rebalance:
+SQL> select operation, state, power, est_minutes from v$asm_operation;
+Space becomes available while the rebalance runs.
+PREVENTION: Alert on usable_file_mb, not only on free_mb. Plan capacity before the diskgroup passes 80 percent.
+
+INCIDENT: ASM diskgroup full
+ERROR: ORA-15041
+DATABASE: CRMPRD version 19.21 on host dbhost07
+SYMPTOM: Adding a datafile fails. Datafiles in diskgroup DATA cannot autoextend.
+ALERT LOG:
+ORA-15041: diskgroup "DATA" space exhausted
+DIAGNOSIS:
+1. Check diskgroup space:
+SQL> select name, type, total_mb, free_mb, usable_file_mb from v$asm_diskgroup;
+Diskgroup DATA has 120 MB free and usable_file_mb is close to zero.
+2. The same check from the command line:
+$ asmcmd lsdg
+ROOT CAUSE: Database growth consumed diskgroup DATA. No new extents can be allocated for any file in the diskgroup.
+FIX: Add a disk to the diskgroup and let ASM rebalance:
+SQL> alter diskgroup DATA add disk '/dev/mapper/asm_data08' rebalance power 8;
+Monitor the rebalance:
+SQL> select operation, state, power, est_minutes from v$asm_operation;
+Space becomes available while the rebalance runs.
+PREVENTION: Alert on usable_file_mb, not only on free_mb. Plan capacity before the diskgroup passes 80 percent.
+
+INCIDENT: Tablespace full
+ERROR: ORA-01653
+DATABASE: CRMPRD version 19.24 on host racnode2
+SYMPTOM: Application inserts into INV.INVOICES are failing. Users report that saving a record returns an error.
+ALERT LOG:
+ORA-01653: unable to extend table INV.INVOICES by 8192 in tablespace FIN_DATA
+DIAGNOSIS:
+1. Check how full the tablespace is:
+SQL> select tablespace_name, used_percent from dba_tablespace_usage_metrics where tablespace_name = 'FIN_DATA';
+The tablespace FIN_DATA is 100 percent used.
+2. Check the datafiles and autoextend:
+SQL> select file_name, bytes/1024/1024 mb, autoextensible from dba_data_files where tablespace_name = 'FIN_DATA';
+ROOT CAUSE: The tablespace FIN_DATA has no free space and the datafiles cannot autoextend. The table needs a new extent and Oracle cannot allocate it.
+FIX: Add a datafile to the tablespace:
+SQL> alter tablespace FIN_DATA add datafile '+DATA' size 10g autoextend on next 1g maxsize 32767m;
+Then ask the application team to retry the insert.
+PREVENTION: Monitor used_percent and raise an alert at 85 percent. Review the growth trend of FIN_DATA every month.
+
+INCIDENT: Archiver stuck, recovery area full
+ERROR: ORA-00257
+DATABASE: PRODFIN version 23.26.1 on host blr-ora-02
+SYMPTOM: All application sessions hang. New connections fail with an archiver error. Only SYSDBA can connect.
+ALERT LOG:
+ORA-00257: Archiver error. Connect AS SYSDBA only until resolved.
+ORA-19809: limit exceeded for recovery files
+ORA-19815: WARNING: db_recovery_file_dest_size of 100G is 100.00% used
+DIAGNOSIS:
+1. Check the fast recovery area usage:
+SQL> select file_type, percent_space_used, percent_space_reclaimable from v$recovery_area_usage;
+ARCHIVED LOG is using almost all the space and nothing is reclaimable.
+2. Check the size limit:
+SQL> show parameter db_recovery_file_dest_size
+ROOT CAUSE: The fast recovery area is full of archived logs. The archiver cannot write a new archived log, so the online redo logs cannot be reused and the database stops all changes.
+FIX: Free space by backing up and deleting archived logs:
+RMAN> backup archivelog all delete input;
+If you need space immediately, increase the limit:
+SQL> alter system set db_recovery_file_dest_size = 200g scope=both;
+The archiver resumes automatically and sessions continue.
+PREVENTION: Monitor v$recovery_area_usage and alert at 80 percent. Make sure the archive log backup job runs and reports failures.
+
+INCIDENT: Shared pool memory exhausted
+ERROR: ORA-04031
+DATABASE: INVPROD version 19.24 on host racnode1
+SYMPTOM: Sessions fail at random with a shared memory error. New logons are sometimes rejected.
+ALERT LOG:
+ORA-04031: unable to allocate 4096 bytes of shared memory ("shared pool","unknown object","sga heap(1,0)","free memory")
+DIAGNOSIS:
+1. Check free memory in the shared pool:
+SQL> select pool, name, bytes/1024/1024 mb from v$sgastat where pool = 'shared pool' and name = 'free memory';
+2. Check for SQL that does not use bind variables:
+SQL> select force_matching_signature, count(*) from v$sql group by force_matching_signature having count(*) > 100 order by 2 desc;
+Thousands of similar statements differ only in literal values.
+ROOT CAUSE: The shared pool is too small and fragmented. Oracle could not find a contiguous chunk of free memory for the request.
+FIX: For immediate relief flush the shared pool, knowing that this causes hard parsing for a while:
+SQL> alter system flush shared_pool;
+Then increase the memory:
+SQL> alter system set sga_target = 24g scope=spfile;
+The permanent fix is to change the application to use bind variables.
+PREVENTION: Track hard parse rate in AWR. Work with developers so that SQL uses bind variables.
+
+INCIDENT: Tablespace full
+ERROR: ORA-01653
+DATABASE: ERPDB version 19.26 on host racnode2
+SYMPTOM: The batch job loading SALES.PAYSLIPS stopped. New rows cannot be inserted.
+ALERT LOG:
+ORA-01653: unable to extend table SALES.PAYSLIPS by 8192 in tablespace HR_DATA
+DIAGNOSIS:
+1. Check how full the tablespace is:
+SQL> select tablespace_name, used_percent from dba_tablespace_usage_metrics where tablespace_name = 'HR_DATA';
+The tablespace HR_DATA is 100 percent used.
+2. Check the datafiles and autoextend:
+SQL> select file_name, bytes/1024/1024 mb, autoextensible from dba_data_files where tablespace_name = 'HR_DATA';
+ROOT CAUSE: The tablespace HR_DATA has no free space and the datafiles cannot autoextend. The table needs a new extent and Oracle cannot allocate it.
+FIX: Add a datafile to the tablespace:
+SQL> alter tablespace HR_DATA add datafile '+DATA' size 20g autoextend on next 1g maxsize 32767m;
+Then ask the application team to retry the insert.
+PREVENTION: Monitor used_percent and raise an alert at 85 percent. Review the growth trend of HR_DATA every month.
+
+INCIDENT: Blocking session, row lock contention
+ERROR: enq: TX - row lock contention
+DATABASE: PRODFIN version 19.24 on host dbhost12
+SYMPTOM: Updates on AUDIT_LOG are stuck. Active sessions keep increasing.
+ALERT LOG:
+No ORA error in the alert log. Sessions are waiting on event enq: TX - row lock contention.
+DIAGNOSIS:
+1. Find the blocker:
+SQL> select sid, serial#, blocking_session, event, seconds_in_wait from v$session where blocking_session is not null;
+Several sessions are blocked by session 388 for 1800 seconds.
+2. Check what the blocker is doing:
+SQL> select sid, serial#, status, sql_id, last_call_et from v$session where sid = 388;
+The blocking session is INACTIVE. It updated rows and never committed.
+ROOT CAUSE: A user ran an update from a SQL tool and left the transaction open. The row locks are held until commit.
+FIX: Ask the owner of the blocking session to commit or roll back. If the owner cannot be reached, kill the blocker:
+SQL> alter system kill session '388,10231' immediate;
+The waiting sessions continue as soon as the lock is released.
+PREVENTION: Keep transactions short. Applications must commit promptly. Set an idle timeout for sessions that hold locks.
+
+INCIDENT: Data Guard standby lag
+ERROR: ORA-16853
+DATABASE: BILLDB version 19.26 on host ora-prd-04
+SYMPTOM: Monitoring reports that the standby apply lag is 45 minutes and growing.
+ALERT LOG:
+ORA-16853: apply lag has exceeded specified threshold
+DIAGNOSIS:
+1. Check the lag on the standby:
+SQL> select name, value, time_computed from v$dataguard_stats where name in ('transport lag', 'apply lag');
+2. Check the broker and the gap:
+DGMGRL> show configuration;
+SQL> select thread#, low_sequence#, high_sequence# from v$archive_gap;
+There is a gap starting at sequence 88211.
+SQL> select process, status, sequence# from v$managed_standby;
+The MRP process is waiting for the missing log.
+ROOT CAUSE: The managed recovery process stopped after an error and was not restarted. Redo is arriving but nobody applies it, so the apply lag grows.
+FIX: Fix redo transport first and check log_archive_dest_2 on the primary. If recovery is stopped, start it on the standby:
+SQL> alter database recover managed standby database disconnect from session;
+If logs are missing, restore them on the primary so that they can be shipped, and the gap resolves automatically.
+PREVENTION: Alert on transport lag and apply lag separately. Check the broker status every day.
+
+INCIDENT: RAC node eviction
+ERROR: CRS-1607
+DATABASE: LOGIDB version 19.21 on host dbhost12
+SYMPTOM: The cluster evicted node racnode2. Services relocated to racnode1.
+ALERT LOG:
+CRS-1612: Network communication with node racnode2 (2) has been missing for 50% of the timeout interval.
+CRS-1610: Network communication with node racnode2 (2) has been missing for 90% of the timeout interval.
+CRS-1607: Node racnode2 is being evicted in cluster incarnation 412345678
+DIAGNOSIS:
+1. Read the ocssd trace on both nodes and compare the timestamps of the missed network heartbeats.
+Check the CSS timeout:
+$ crsctl get css misscount
+The misscount is 30 seconds.
+2. Check the private interconnect:
+$ oifcfg getif
+$ ping -I eth1 -c 5 racnode2-priv
+Check /var/log/messages for link down messages on the private interface. Check OSWatcher data for CPU and memory starvation at the time of the eviction.
+ROOT CAUSE: The private interconnect between the nodes failed. Node racnode2 missed the network heartbeat for longer than misscount, so CSS evicted it to protect the cluster from split brain.
+FIX: Repair the private network: check the NIC, the cable, the switch port and the bonding configuration. After the network is stable, start the clusterware on the evicted node:
+# crsctl start crs
+Then verify:
+$ crsctl check cluster -all
+$ crsctl stat res -t
+PREVENTION: Use redundant private interfaces. Monitor packet loss on the interconnect. Keep OSWatcher running so that evidence is available.
+
+INCIDENT: Blocking session, row lock contention
+ERROR: enq: TX - row lock contention
+DATABASE: SALESDB version 19.24 on host dbhost12
+SYMPTOM: Updates on STOCK_MOVES are stuck. Active sessions keep increasing.
+ALERT LOG:
+No ORA error in the alert log. Sessions are waiting on event enq: TX - row lock contention.
+DIAGNOSIS:
+1. Find the blocker:
+SQL> select sid, serial#, blocking_session, event, seconds_in_wait from v$session where blocking_session is not null;
+Several sessions are blocked by session 388 for 600 seconds.
+2. Check what the blocker is doing:
+SQL> select sid, serial#, status, sql_id, last_call_et from v$session where sid = 388;
+The blocking session is INACTIVE. It updated rows and never committed.
+ROOT CAUSE: A user ran an update from a SQL tool and left the transaction open. The row locks are held until commit.
+FIX: Ask the owner of the blocking session to commit or roll back. If the owner cannot be reached, kill the blocker:
+SQL> alter system kill session '388,5521' immediate;
+The waiting sessions continue as soon as the lock is released.
+PREVENTION: Keep transactions short. Applications must commit promptly. Set an idle timeout for sessions that hold locks.
+
+INCIDENT: Deadlock
+ERROR: ORA-00060
+DATABASE: DWHPROD version 19.26 on host ora-prd-04
+SYMPTOM: Two application jobs fail when they run at the same time. Each one works when it runs alone.
+ALERT LOG:
+ORA-00060: deadlock detected while waiting for resource
+The alert log points to a trace file that contains the deadlock graph.
+DIAGNOSIS:
+1. Open the trace file named in the alert log and read the deadlock graph. It shows two sessions, each holding a TX lock in exclusive mode and waiting for the lock held by the other.
+2. Check for foreign keys without an index:
+SQL> select table_name, constraint_name from dba_constraints where constraint_type = 'R' and owner = 'APPUSER';
+ROOT CAUSE: Session one locked a row in SHIPMENTS and then wanted a row in INVOICES. Session two locked the same rows in the opposite order. Each waits for the other, so Oracle detects the deadlock and rolls back one statement.
+FIX: Oracle already resolved the deadlock by rolling back one statement. The failed session must roll back and retry. The real fix is in the application: lock rows in the same order in every transaction, and create an index on unindexed foreign key columns.
+PREVENTION: Review the deadlock graph with the developers. Keep transactions short and lock rows in a consistent order.
+
+INCIDENT: Data Guard standby lag
+ERROR: ORA-16853
+DATABASE: INVPROD version 19.21 on host racnode1
+SYMPTOM: The standby database is 360 minutes behind the primary. The broker shows a warning.
+ALERT LOG:
+ORA-16853: apply lag has exceeded specified threshold
+DIAGNOSIS:
+1. Check the lag on the standby:
+SQL> select name, value, time_computed from v$dataguard_stats where name in ('transport lag', 'apply lag');
+2. Check the broker and the gap:
+DGMGRL> show configuration;
+SQL> select thread#, low_sequence#, high_sequence# from v$archive_gap;
+There is a gap starting at sequence 120377.
+SQL> select process, status, sequence# from v$managed_standby;
+The MRP process is waiting for the missing log.
+ROOT CAUSE: The managed recovery process stopped after an error and was not restarted. Redo is arriving but nobody applies it, so the apply lag grows.
+FIX: Fix redo transport first and check log_archive_dest_2 on the primary. If recovery is stopped, start it on the standby:
+SQL> alter database recover managed standby database disconnect from session;
+If logs are missing, restore them on the primary so that they can be shipped, and the gap resolves automatically.
+PREVENTION: Alert on transport lag and apply lag separately. Check the broker status every day.
+
+INCIDENT: Tablespace full
+ERROR: ORA-01653
+DATABASE: PAYPRD version 19.24 on host blr-ora-01
+SYMPTOM: The batch job loading HRMS.ORDERS stopped. New rows cannot be inserted.
+ALERT LOG:
+ORA-01653: unable to extend table HRMS.ORDERS by 8192 in tablespace HR_DATA
+DIAGNOSIS:
+1. Check how full the tablespace is:
+SQL> select tablespace_name, used_percent from dba_tablespace_usage_metrics where tablespace_name = 'HR_DATA';
+The tablespace HR_DATA is 100 percent used.
+2. Check the datafiles and autoextend:
+SQL> select file_name, bytes/1024/1024 mb, autoextensible from dba_data_files where tablespace_name = 'HR_DATA';
+ROOT CAUSE: Data growth filled tablespace HR_DATA. The datafiles reached their maximum size, so the segment cannot extend.
+FIX: Add a datafile to the tablespace:
+SQL> alter tablespace HR_DATA add datafile '+DATA' size 5g autoextend on next 1g maxsize 32767m;
+Then ask the application team to retry the insert.
+PREVENTION: Monitor used_percent and raise an alert at 85 percent. Review the growth trend of HR_DATA every month.
+
+INCIDENT: Deadlock
+ERROR: ORA-00060
+DATABASE: INVPROD version 19.24 on host dbhost07
+SYMPTOM: Two application jobs fail when they run at the same time. Each one works when it runs alone.
+ALERT LOG:
+ORA-00060: deadlock detected while waiting for resource
+The alert log points to a trace file that contains the deadlock graph.
+DIAGNOSIS:
+1. Open the trace file named in the alert log and read the deadlock graph. It shows two sessions, each holding a TX lock in exclusive mode and waiting for the lock held by the other.
+2. Check for foreign keys without an index:
+SQL> select table_name, constraint_name from dba_constraints where constraint_type = 'R' and owner = 'FIN';
+ROOT CAUSE: The application locks rows in a different order in two code paths. A deadlock is an application design problem, not a database bug.
+FIX: Oracle already resolved the deadlock by rolling back one statement. The failed session must roll back and retry. The real fix is in the application: lock rows in the same order in every transaction, and create an index on unindexed foreign key columns.
+PREVENTION: Review the deadlock graph with the developers. Keep transactions short and lock rows in a consistent order.
+
+INCIDENT: Snapshot too old
+ERROR: ORA-01555
+DATABASE: ERPDB version 19.26 on host blr-ora-02
+SYMPTOM: A long running report on INVOICES fails after 120 minutes.
+ALERT LOG:
+ORA-01555: snapshot too old: rollback segment number 12 with name "_SYSSMU12_3456$" too small
+DIAGNOSIS:
+1. Check undo retention:
+SQL> show parameter undo_retention
+undo_retention is 900 seconds.
+2. Check the longest query and the tuned retention:
+SQL> select max(maxquerylen), max(tuned_undoretention) from v$undostat;
+The longest query ran 7200 seconds, which is longer than the undo retention.
+ROOT CAUSE: Undo data needed for read consistency was overwritten before the long query finished. The undo tablespace is too small to keep undo for the full query time.
+FIX: Increase undo retention and make sure the undo tablespace can hold it:
+SQL> alter system set undo_retention = 9000 scope=both;
+SQL> alter tablespace UNDOTBS1 add datafile '+DATA' size 10g;
+Also tune the query so that it runs faster, and avoid heavy DML on INVOICES during the report.
+PREVENTION: Size the undo tablespace for the longest query. Schedule long reports outside the batch update window.
+
+INCIDENT: Temp tablespace full
+ERROR: ORA-01652
+DATABASE: ERPDB version 19.26 on host dbhost12
+SYMPTOM: A report from schema SALES fails during a large sort. Other sessions also start failing.
+ALERT LOG:
+ORA-01652: unable to extend temp segment by 128 in tablespace TEMP
+DIAGNOSIS:
+1. Check temp space:
+SQL> select tablespace_name, tablespace_size/1024/1024 mb, free_space/1024/1024 free_mb from dba_temp_free_space;
+2. Find which session is using temp:
+SQL> select s.sid, s.username, u.segtype, u.blocks from v$tempseg_usage u, v$session s where u.session_addr = s.saddr order by u.blocks desc;
+One session is using most of the temp space for a hash join.
+ROOT CAUSE: The temp tablespace is too small for the workload. Several parallel queries were sorting at the same time.
+FIX: Add a tempfile for immediate relief:
+SQL> alter tablespace TEMP add tempfile '+DATA' size 30g;
+Then tune the SQL statement that uses the most temp space. Check the join conditions and the execution plan.
+PREVENTION: Monitor temp usage. Review SQL that uses large sorts. Consider a separate temp tablespace for batch users.
+
+INCIDENT: Tablespace full
+ERROR: ORA-01653
+DATABASE: CRMPRD version 19.26 on host ora-prd-04
+SYMPTOM: Application inserts into APPUSER.ORDERS are failing. Users report that saving a record returns an error.
+ALERT LOG:
+ORA-01653: unable to extend table APPUSER.ORDERS by 8192 in tablespace HR_DATA
+DIAGNOSIS:
+1. Check how full the tablespace is:
+SQL> select tablespace_name, used_percent from dba_tablespace_usage_metrics where tablespace_name = 'HR_DATA';
+The tablespace HR_DATA is 100 percent used.
+2. Check the datafiles and autoextend:
+SQL> select file_name, bytes/1024/1024 mb, autoextensible from dba_data_files where tablespace_name = 'HR_DATA';
+ROOT CAUSE: Data growth filled tablespace HR_DATA. The datafiles reached their maximum size, so the segment cannot extend.
+FIX: Add a datafile to the tablespace:
+SQL> alter tablespace HR_DATA add datafile '+DATA' size 5g autoextend on next 1g maxsize 32767m;
+Then ask the application team to retry the insert.
+PREVENTION: Monitor used_percent and raise an alert at 85 percent. Review the growth trend of HR_DATA every month.
+
+INCIDENT: Temp tablespace full
+ERROR: ORA-01652
+DATABASE: PAYPRD version 19.24 on host blr-ora-01
+SYMPTOM: Queries with hash joins and order by fail for user FIN.
+ALERT LOG:
+ORA-01652: unable to extend temp segment by 128 in tablespace TEMP
+DIAGNOSIS:
+1. Check temp space:
+SQL> select tablespace_name, tablespace_size/1024/1024 mb, free_space/1024/1024 free_mb from dba_temp_free_space;
+2. Find which session is using temp:
+SQL> select s.sid, s.username, u.segtype, u.blocks from v$tempseg_usage u, v$session s where u.session_addr = s.saddr order by u.blocks desc;
+One session is using most of the temp space for a hash join.
+ROOT CAUSE: The temp tablespace is too small for the workload. Several parallel queries were sorting at the same time.
+FIX: Add a tempfile for immediate relief:
+SQL> alter tablespace TEMP add tempfile '+DATA' size 30g;
+Then tune the SQL statement that uses the most temp space. Check the join conditions and the execution plan.
+PREVENTION: Monitor temp usage. Review SQL that uses large sorts. Consider a separate temp tablespace for batch users.
+
+INCIDENT: Data Guard standby lag
+ERROR: ORA-16853
+DATABASE: LOGIDB version 19.21 on host exa-db03
+SYMPTOM: Monitoring reports that the standby apply lag is 90 minutes and growing.
+ALERT LOG:
+ORA-16853: apply lag has exceeded specified threshold
+DIAGNOSIS:
+1. Check the lag on the standby:
+SQL> select name, value, time_computed from v$dataguard_stats where name in ('transport lag', 'apply lag');
+2. Check the broker and the gap:
+DGMGRL> show configuration;
+SQL> select thread#, low_sequence#, high_sequence# from v$archive_gap;
+There is a gap starting at sequence 88211.
+SQL> select process, status, sequence# from v$managed_standby;
+The MRP process is waiting for the missing log.
+ROOT CAUSE: A network problem stopped redo transport for a while. The standby is missing archived logs, so the apply process waits for the gap to be resolved.
+FIX: Fix redo transport first and check log_archive_dest_2 on the primary. If recovery is stopped, start it on the standby:
+SQL> alter database recover managed standby database disconnect from session;
+If logs are missing, restore them on the primary so that they can be shipped, and the gap resolves automatically.
+PREVENTION: Alert on transport lag and apply lag separately. Check the broker status every day.
+
+INCIDENT: Data Guard standby lag
+ERROR: ORA-16853
+DATABASE: QASDB version 19.24 on host dbhost12
+SYMPTOM: Monitoring reports that the standby apply lag is 90 minutes and growing.
+ALERT LOG:
+ORA-16853: apply lag has exceeded specified threshold
+DIAGNOSIS:
+1. Check the lag on the standby:
+SQL> select name, value, time_computed from v$dataguard_stats where name in ('transport lag', 'apply lag');
+2. Check the broker and the gap:
+DGMGRL> show configuration;
+SQL> select thread#, low_sequence#, high_sequence# from v$archive_gap;
+There is a gap starting at sequence 88211.
+SQL> select process, status, sequence# from v$managed_standby;
+The MRP process is waiting for the missing log.
+ROOT CAUSE: A network problem stopped redo transport for a while. The standby is missing archived logs, so the apply process waits for the gap to be resolved.
+FIX: Fix redo transport first and check log_archive_dest_2 on the primary. If recovery is stopped, start it on the standby:
+SQL> alter database recover managed standby database disconnect from session;
+If logs are missing, restore them on the primary so that they can be shipped, and the gap resolves automatically.
+PREVENTION: Alert on transport lag and apply lag separately. Check the broker status every day.
+
+INCIDENT: Shared pool memory exhausted
+ERROR: ORA-04031
+DATABASE: HRPRD version 23.26.1 on host dbhost12
+SYMPTOM: The application throws memory allocation errors during peak hours. Parsing is slow.
+ALERT LOG:
+ORA-04031: unable to allocate 4160 bytes of shared memory ("shared pool","unknown object","sga heap(1,0)","free memory")
+DIAGNOSIS:
+1. Check free memory in the shared pool:
+SQL> select pool, name, bytes/1024/1024 mb from v$sgastat where pool = 'shared pool' and name = 'free memory';
+2. Check for SQL that does not use bind variables:
+SQL> select force_matching_signature, count(*) from v$sql group by force_matching_signature having count(*) > 100 order by 2 desc;
+Thousands of similar statements differ only in literal values.
+ROOT CAUSE: The shared pool is too small and fragmented. Oracle could not find a contiguous chunk of free memory for the request.
+FIX: For immediate relief flush the shared pool, knowing that this causes hard parsing for a while:
+SQL> alter system flush shared_pool;
+Then increase the memory:
+SQL> alter system set sga_target = 24g scope=spfile;
+The permanent fix is to change the application to use bind variables.
+PREVENTION: Track hard parse rate in AWR. Work with developers so that SQL uses bind variables.
+
+INCIDENT: Shared pool memory exhausted
+ERROR: ORA-04031
+DATABASE: CRMPRD version 23.26.1 on host ora-prd-04
+SYMPTOM: The application throws memory allocation errors during peak hours. Parsing is slow.
+ALERT LOG:
+ORA-04031: unable to allocate 65560 bytes of shared memory ("shared pool","unknown object","sga heap(1,0)","free memory")
+DIAGNOSIS:
+1. Check free memory in the shared pool:
+SQL> select pool, name, bytes/1024/1024 mb from v$sgastat where pool = 'shared pool' and name = 'free memory';
+2. Check for SQL that does not use bind variables:
+SQL> select force_matching_signature, count(*) from v$sql group by force_matching_signature having count(*) > 100 order by 2 desc;
+Thousands of similar statements differ only in literal values.
+ROOT CAUSE: The shared pool is too small and fragmented. Oracle could not find a contiguous chunk of free memory for the request.
+FIX: For immediate relief flush the shared pool, knowing that this causes hard parsing for a while:
+SQL> alter system flush shared_pool;
+Then increase the memory:
+SQL> alter system set sga_target = 24g scope=spfile;
+The permanent fix is to change the application to use bind variables.
+PREVENTION: Track hard parse rate in AWR. Work with developers so that SQL uses bind variables.
+
+INCIDENT: Deadlock
+ERROR: ORA-00060
+DATABASE: PAYPRD version 19.26 on host racnode2
+SYMPTOM: A batch program fails from time to time with a deadlock error on SHIPMENTS.
+ALERT LOG:
+ORA-00060: deadlock detected while waiting for resource
+The alert log points to a trace file that contains the deadlock graph.
+DIAGNOSIS:
+1. Open the trace file named in the alert log and read the deadlock graph. It shows two sessions, each holding a TX lock in exclusive mode and waiting for the lock held by the other.
+2. Check for foreign keys without an index:
+SQL> select table_name, constraint_name from dba_constraints where constraint_type = 'R' and owner = 'HRMS';
+ROOT CAUSE: Session one locked a row in SHIPMENTS and then wanted a row in AUDIT_LOG. Session two locked the same rows in the opposite order. Each waits for the other, so Oracle detects the deadlock and rolls back one statement.
+FIX: Oracle already resolved the deadlock by rolling back one statement. The failed session must roll back and retry. The real fix is in the application: lock rows in the same order in every transaction, and create an index on unindexed foreign key columns.
+PREVENTION: Review the deadlock graph with the developers. Keep transactions short and lock rows in a consistent order.
+
+INCIDENT: Data Guard standby lag
+ERROR: ORA-16853
+DATABASE: SALESDB version 23.26.1 on host dbhost07
+SYMPTOM: Monitoring reports that the standby apply lag is 90 minutes and growing.
+ALERT LOG:
+ORA-16853: apply lag has exceeded specified threshold
+DIAGNOSIS:
+1. Check the lag on the standby:
+SQL> select name, value, time_computed from v$dataguard_stats where name in ('transport lag', 'apply lag');
+2. Check the broker and the gap:
+DGMGRL> show configuration;
+SQL> select thread#, low_sequence#, high_sequence# from v$archive_gap;
+There is a gap starting at sequence 120377.
+SQL> select process, status, sequence# from v$managed_standby;
+The MRP process is waiting for the missing log.
+ROOT CAUSE: The managed recovery process stopped after an error and was not restarted. Redo is arriving but nobody applies it, so the apply lag grows.
+FIX: Fix redo transport first and check log_archive_dest_2 on the primary. If recovery is stopped, start it on the standby:
+SQL> alter database recover managed standby database disconnect from session;
+If logs are missing, restore them on the primary so that they can be shipped, and the gap resolves automatically.
+PREVENTION: Alert on transport lag and apply lag separately. Check the broker status every day.
+
+INCIDENT: Temp tablespace full
+ERROR: ORA-01652
+DATABASE: DWHPROD version 23.26.1 on host blr-ora-02
+SYMPTOM: Queries with hash joins and order by fail for user INV.
+ALERT LOG:
+ORA-01652: unable to extend temp segment by 128 in tablespace TEMP
+DIAGNOSIS:
+1. Check temp space:
+SQL> select tablespace_name, tablespace_size/1024/1024 mb, free_space/1024/1024 free_mb from dba_temp_free_space;
+2. Find which session is using temp:
+SQL> select s.sid, s.username, u.segtype, u.blocks from v$tempseg_usage u, v$session s where u.session_addr = s.saddr order by u.blocks desc;
+One session is using most of the temp space for a hash join.
+ROOT CAUSE: One SQL statement is sorting or hash joining far more rows than expected and consumed all temp space. A missing join condition or a bad execution plan is the usual reason.
+FIX: Add a tempfile for immediate relief:
+SQL> alter tablespace TEMP add tempfile '+DATA' size 30g;
+Then tune the SQL statement that uses the most temp space. Check the join conditions and the execution plan.
+PREVENTION: Monitor temp usage. Review SQL that uses large sorts. Consider a separate temp tablespace for batch users.
+
+INCIDENT: ASM diskgroup full
+ERROR: ORA-15041
+DATABASE: PAYPRD version 19.21 on host exa-db03
+SYMPTOM: Adding a datafile fails. Datafiles in diskgroup DATA cannot autoextend.
+ALERT LOG:
+ORA-15041: diskgroup "DATA" space exhausted
+DIAGNOSIS:
+1. Check diskgroup space:
+SQL> select name, type, total_mb, free_mb, usable_file_mb from v$asm_diskgroup;
+Diskgroup DATA has 512 MB free and usable_file_mb is close to zero.
+2. The same check from the command line:
+$ asmcmd lsdg
+ROOT CAUSE: Diskgroup DATA is full. With normal redundancy every extent is mirrored, so usable_file_mb is the number that matters, not free_mb.
+FIX: Add a disk to the diskgroup and let ASM rebalance:
+SQL> alter diskgroup DATA add disk '/dev/mapper/asm_data06' rebalance power 8;
+Monitor the rebalance:
+SQL> select operation, state, power, est_minutes from v$asm_operation;
+Space becomes available while the rebalance runs.
+PREVENTION: Alert on usable_file_mb, not only on free_mb. Plan capacity before the diskgroup passes 80 percent.
+
+INCIDENT: Archiver stuck, recovery area full
+ERROR: ORA-00257
+DATABASE: ERPDB version 23.26.1 on host dbhost12
+SYMPTOM: The database is frozen. DML sessions wait on log file switch (archiving needed).
+ALERT LOG:
+ORA-00257: Archiver error. Connect AS SYSDBA only until resolved.
+ORA-19809: limit exceeded for recovery files
+ORA-19815: WARNING: db_recovery_file_dest_size of 100G is 100.00% used
+DIAGNOSIS:
+1. Check the fast recovery area usage:
+SQL> select file_type, percent_space_used, percent_space_reclaimable from v$recovery_area_usage;
+ARCHIVED LOG is using almost all the space and nothing is reclaimable.
+2. Check the size limit:
+SQL> show parameter db_recovery_file_dest_size
+ROOT CAUSE: The fast recovery area is full of archived logs. The archiver cannot write a new archived log, so the online redo logs cannot be reused and the database stops all changes.
+FIX: Free space by backing up and deleting archived logs:
+RMAN> backup archivelog all delete input;
+If you need space immediately, increase the limit:
+SQL> alter system set db_recovery_file_dest_size = 200g scope=both;
+The archiver resumes automatically and sessions continue.
+PREVENTION: Monitor v$recovery_area_usage and alert at 80 percent. Make sure the archive log backup job runs and reports failures.
+
+INCIDENT: Deadlock
+ERROR: ORA-00060
+DATABASE: CRMPRD version 19.21 on host dbhost12
+SYMPTOM: Two application jobs fail when they run at the same time. Each one works when it runs alone.
+ALERT LOG:
+ORA-00060: deadlock detected while waiting for resource
+The alert log points to a trace file that contains the deadlock graph.
+DIAGNOSIS:
+1. Open the trace file named in the alert log and read the deadlock graph. It shows two sessions, each holding a TX lock in exclusive mode and waiting for the lock held by the other.
+2. Check for foreign keys without an index:
+SQL> select table_name, constraint_name from dba_constraints where constraint_type = 'R' and owner = 'SALES';
+ROOT CAUSE: The application locks rows in a different order in two code paths. A deadlock is an application design problem, not a database bug.
+FIX: Oracle already resolved the deadlock by rolling back one statement. The failed session must roll back and retry. The real fix is in the application: lock rows in the same order in every transaction, and create an index on unindexed foreign key columns.
+PREVENTION: Review the deadlock graph with the developers. Keep transactions short and lock rows in a consistent order.
+
+INCIDENT: RAC node eviction
+ERROR: CRS-1607
+DATABASE: CRMPRD version 19.21 on host dbhost07
+SYMPTOM: Node racnode2 rebooted without warning. Instances on racnode2 went down and sessions failed over to racnode1.
+ALERT LOG:
+CRS-1612: Network communication with node racnode2 (2) has been missing for 50% of the timeout interval.
+CRS-1610: Network communication with node racnode2 (2) has been missing for 90% of the timeout interval.
+CRS-1607: Node racnode2 is being evicted in cluster incarnation 412345678
+DIAGNOSIS:
+1. Read the ocssd trace on both nodes and compare the timestamps of the missed network heartbeats.
+Check the CSS timeout:
+$ crsctl get css misscount
+The misscount is 30 seconds.
+2. Check the private interconnect:
+$ oifcfg getif
+$ ping -I eth1 -c 5 racnode2-priv
+Check /var/log/messages for link down messages on the private interface. Check OSWatcher data for CPU and memory starvation at the time of the eviction.
+ROOT CAUSE: Node racnode2 was starved of CPU and memory, so the ocssd process could not send the network heartbeat in time. After 30 seconds the other node evicted it.
+FIX: Repair the private network: check the NIC, the cable, the switch port and the bonding configuration. After the network is stable, start the clusterware on the evicted node:
+# crsctl start crs
+Then verify:
+$ crsctl check cluster -all
+$ crsctl stat res -t
+PREVENTION: Use redundant private interfaces. Monitor packet loss on the interconnect. Keep OSWatcher running so that evidence is available.
+
+INCIDENT: Archiver stuck, recovery area full
+ERROR: ORA-00257
+DATABASE: PAYPRD version 19.24 on host exa-db03
+SYMPTOM: All application sessions hang. New connections fail with an archiver error. Only SYSDBA can connect.
+ALERT LOG:
+ORA-00257: Archiver error. Connect AS SYSDBA only until resolved.
+ORA-19809: limit exceeded for recovery files
+ORA-19815: WARNING: db_recovery_file_dest_size of 200G is 100.00% used
+DIAGNOSIS:
+1. Check the fast recovery area usage:
+SQL> select file_type, percent_space_used, percent_space_reclaimable from v$recovery_area_usage;
+ARCHIVED LOG is using almost all the space and nothing is reclaimable.
+2. Check the size limit:
+SQL> show parameter db_recovery_file_dest_size
+ROOT CAUSE: The fast recovery area is full of archived logs. The archiver cannot write a new archived log, so the online redo logs cannot be reused and the database stops all changes.
+FIX: Free space by backing up and deleting archived logs:
+RMAN> backup archivelog all delete input;
+If you need space immediately, increase the limit:
+SQL> alter system set db_recovery_file_dest_size = 400g scope=both;
+The archiver resumes automatically and sessions continue.
+PREVENTION: Monitor v$recovery_area_usage and alert at 80 percent. Make sure the archive log backup job runs and reports failures.
+
+INCIDENT: Temp tablespace full
+ERROR: ORA-01652
+DATABASE: PAYPRD version 23.26.1 on host racnode1
+SYMPTOM: A report from schema SALES fails during a large sort. Other sessions also start failing.
+ALERT LOG:
+ORA-01652: unable to extend temp segment by 128 in tablespace TEMP
+DIAGNOSIS:
+1. Check temp space:
+SQL> select tablespace_name, tablespace_size/1024/1024 mb, free_space/1024/1024 free_mb from dba_temp_free_space;
+2. Find which session is using temp:
+SQL> select s.sid, s.username, u.segtype, u.blocks from v$tempseg_usage u, v$session s where u.session_addr = s.saddr order by u.blocks desc;
+One session is using most of the temp space for a hash join.
+ROOT CAUSE: The temp tablespace is too small for the workload. Several parallel queries were sorting at the same time.
+FIX: Add a tempfile for immediate relief:
+SQL> alter tablespace TEMP add tempfile '+DATA' size 10g;
+Then tune the SQL statement that uses the most temp space. Check the join conditions and the execution plan.
+PREVENTION: Monitor temp usage. Review SQL that uses large sorts. Consider a separate temp tablespace for batch users.
+
+INCIDENT: Snapshot too old
+ERROR: ORA-01555
+DATABASE: BILLDB version 23.26.1 on host racnode1
+SYMPTOM: A long running report on ORDERS fails after 240 minutes.
+ALERT LOG:
+ORA-01555: snapshot too old: rollback segment number 12 with name "_SYSSMU12_3456$" too small
+DIAGNOSIS:
+1. Check undo retention:
+SQL> show parameter undo_retention
+undo_retention is 900 seconds.
+2. Check the longest query and the tuned retention:
+SQL> select max(maxquerylen), max(tuned_undoretention) from v$undostat;
+The longest query ran 14400 seconds, which is longer than the undo retention.
+ROOT CAUSE: The query needs a read consistent image of blocks that were changed after the query started. The undo for those changes was already overwritten, so Oracle cannot rebuild the old image.
+FIX: Increase undo retention and make sure the undo tablespace can hold it:
+SQL> alter system set undo_retention = 16200 scope=both;
+SQL> alter tablespace UNDOTBS1 add datafile '+DATA' size 10g;
+Also tune the query so that it runs faster, and avoid heavy DML on ORDERS during the report.
+PREVENTION: Size the undo tablespace for the longest query. Schedule long reports outside the batch update window.
+
+INCIDENT: Shared pool memory exhausted
+ERROR: ORA-04031
+DATABASE: PAYPRD version 19.21 on host racnode1
+SYMPTOM: The application throws memory allocation errors during peak hours. Parsing is slow.
+ALERT LOG:
+ORA-04031: unable to allocate 4160 bytes of shared memory ("shared pool","unknown object","sga heap(1,0)","free memory")
+DIAGNOSIS:
+1. Check free memory in the shared pool:
+SQL> select pool, name, bytes/1024/1024 mb from v$sgastat where pool = 'shared pool' and name = 'free memory';
+2. Check for SQL that does not use bind variables:
+SQL> select force_matching_signature, count(*) from v$sql group by force_matching_signature having count(*) > 100 order by 2 desc;
+Thousands of similar statements differ only in literal values.
+ROOT CAUSE: The application builds SQL with literal values instead of bind variables. Every statement is hard parsed and stored separately, which fills and fragments the shared pool.
+FIX: For immediate relief flush the shared pool, knowing that this causes hard parsing for a while:
+SQL> alter system flush shared_pool;
+Then increase the memory:
+SQL> alter system set sga_target = 24g scope=spfile;
+The permanent fix is to change the application to use bind variables.
+PREVENTION: Track hard parse rate in AWR. Work with developers so that SQL uses bind variables.
+
+INCIDENT: Snapshot too old
+ERROR: ORA-01555
+DATABASE: LOGIDB version 19.21 on host dbhost12
+SYMPTOM: The nightly export fails after running for 180 minutes. Short queries work fine.
+ALERT LOG:
+ORA-01555: snapshot too old: rollback segment number 12 with name "_SYSSMU12_3456$" too small
+DIAGNOSIS:
+1. Check undo retention:
+SQL> show parameter undo_retention
+undo_retention is 900 seconds.
+2. Check the longest query and the tuned retention:
+SQL> select max(maxquerylen), max(tuned_undoretention) from v$undostat;
+The longest query ran 10800 seconds, which is longer than the undo retention.
+ROOT CAUSE: Undo data needed for read consistency was overwritten before the long query finished. The undo tablespace is too small to keep undo for the full query time.
+FIX: Increase undo retention and make sure the undo tablespace can hold it:
+SQL> alter system set undo_retention = 12600 scope=both;
+SQL> alter tablespace UNDOTBS1 add datafile '+DATA' size 10g;
+Also tune the query so that it runs faster, and avoid heavy DML on PAYSLIPS during the report.
+PREVENTION: Size the undo tablespace for the longest query. Schedule long reports outside the batch update window.
+
+INCIDENT: ASM diskgroup full
+ERROR: ORA-15041
+DATABASE: QASDB version 23.26.1 on host exa-db03
+SYMPTOM: Adding a datafile fails. Datafiles in diskgroup RECO cannot autoextend.
+ALERT LOG:
+ORA-15041: diskgroup "RECO" space exhausted
+DIAGNOSIS:
+1. Check diskgroup space:
+SQL> select name, type, total_mb, free_mb, usable_file_mb from v$asm_diskgroup;
+Diskgroup RECO has 512 MB free and usable_file_mb is close to zero.
+2. The same check from the command line:
+$ asmcmd lsdg
+ROOT CAUSE: Diskgroup RECO is full. With normal redundancy every extent is mirrored, so usable_file_mb is the number that matters, not free_mb.
+FIX: Add a disk to the diskgroup and let ASM rebalance:
+SQL> alter diskgroup RECO add disk '/dev/mapper/asm_reco08' rebalance power 8;
+Monitor the rebalance:
+SQL> select operation, state, power, est_minutes from v$asm_operation;
+Space becomes available while the rebalance runs.
+PREVENTION: Alert on usable_file_mb, not only on free_mb. Plan capacity before the diskgroup passes 80 percent.
+
+INCIDENT: Archiver stuck, recovery area full
+ERROR: ORA-00257
+DATABASE: QASDB version 19.24 on host ora-prd-04
+SYMPTOM: All application sessions hang. New connections fail with an archiver error. Only SYSDBA can connect.
+ALERT LOG:
+ORA-00257: Archiver error. Connect AS SYSDBA only until resolved.
+ORA-19809: limit exceeded for recovery files
+ORA-19815: WARNING: db_recovery_file_dest_size of 500G is 100.00% used
+DIAGNOSIS:
+1. Check the fast recovery area usage:
+SQL> select file_type, percent_space_used, percent_space_reclaimable from v$recovery_area_usage;
+ARCHIVED LOG is using almost all the space and nothing is reclaimable.
+2. Check the size limit:
+SQL> show parameter db_recovery_file_dest_size
+ROOT CAUSE: The fast recovery area is full of archived logs. The archiver cannot write a new archived log, so the online redo logs cannot be reused and the database stops all changes.
+FIX: Free space by backing up and deleting archived logs:
+RMAN> backup archivelog all delete input;
+If you need space immediately, increase the limit:
+SQL> alter system set db_recovery_file_dest_size = 1000g scope=both;
+The archiver resumes automatically and sessions continue.
+PREVENTION: Monitor v$recovery_area_usage and alert at 80 percent. Make sure the archive log backup job runs and reports failures.
+
+INCIDENT: Temp tablespace full
+ERROR: ORA-01652
+DATABASE: MESPROD version 19.21 on host racnode2
+SYMPTOM: A report from schema INV fails during a large sort. Other sessions also start failing.
+ALERT LOG:
+ORA-01652: unable to extend temp segment by 128 in tablespace TEMP
+DIAGNOSIS:
+1. Check temp space:
+SQL> select tablespace_name, tablespace_size/1024/1024 mb, free_space/1024/1024 free_mb from dba_temp_free_space;
+2. Find which session is using temp:
+SQL> select s.sid, s.username, u.segtype, u.blocks from v$tempseg_usage u, v$session s where u.session_addr = s.saddr order by u.blocks desc;
+One session is using most of the temp space for a hash join.
+ROOT CAUSE: The temp tablespace is too small for the workload. Several parallel queries were sorting at the same time.
+FIX: Add a tempfile for immediate relief:
+SQL> alter tablespace TEMP add tempfile '+DATA' size 30g;
+Then tune the SQL statement that uses the most temp space. Check the join conditions and the execution plan.
+PREVENTION: Monitor temp usage. Review SQL that uses large sorts. Consider a separate temp tablespace for batch users.
+
+INCIDENT: Blocking session, row lock contention
+ERROR: enq: TX - row lock contention
+DATABASE: INVPROD version 19.24 on host blr-ora-01
+SYMPTOM: Users say the screen hangs when they update AUDIT_LOG. No error is shown, the session just waits.
+ALERT LOG:
+No ORA error in the alert log. Sessions are waiting on event enq: TX - row lock contention.
+DIAGNOSIS:
+1. Find the blocker:
+SQL> select sid, serial#, blocking_session, event, seconds_in_wait from v$session where blocking_session is not null;
+Several sessions are blocked by session 214 for 1800 seconds.
+2. Check what the blocker is doing:
+SQL> select sid, serial#, status, sql_id, last_call_et from v$session where sid = 214;
+The blocking session is INACTIVE. It updated rows and never committed.
+ROOT CAUSE: A user ran an update from a SQL tool and left the transaction open. The row locks are held until commit.
+FIX: Ask the owner of the blocking session to commit or roll back. If the owner cannot be reached, kill the blocker:
+SQL> alter system kill session '214,5521' immediate;
+The waiting sessions continue as soon as the lock is released.
+PREVENTION: Keep transactions short. Applications must commit promptly. Set an idle timeout for sessions that hold locks.
+
+INCIDENT: Deadlock
+ERROR: ORA-00060
+DATABASE: LOGIDB version 19.21 on host dbhost12
+SYMPTOM: Two application jobs fail when they run at the same time. Each one works when it runs alone.
+ALERT LOG:
+ORA-00060: deadlock detected while waiting for resource
+The alert log points to a trace file that contains the deadlock graph.
+DIAGNOSIS:
+1. Open the trace file named in the alert log and read the deadlock graph. It shows two sessions, each holding a TX lock in exclusive mode and waiting for the lock held by the other.
+2. Check for foreign keys without an index:
+SQL> select table_name, constraint_name from dba_constraints where constraint_type = 'R' and owner = 'HRMS';
+ROOT CAUSE: Session one locked a row in SHIPMENTS and then wanted a row in INVOICES. Session two locked the same rows in the opposite order. Each waits for the other, so Oracle detects the deadlock and rolls back one statement.
+FIX: Oracle already resolved the deadlock by rolling back one statement. The failed session must roll back and retry. The real fix is in the application: lock rows in the same order in every transaction, and create an index on unindexed foreign key columns.
+PREVENTION: Review the deadlock graph with the developers. Keep transactions short and lock rows in a consistent order.
+
+INCIDENT: Data Guard standby lag
+ERROR: ORA-16853
+DATABASE: ERPDB version 19.26 on host dbhost12
+SYMPTOM: The standby database is 180 minutes behind the primary. The broker shows a warning.
+ALERT LOG:
+ORA-16853: apply lag has exceeded specified threshold
+DIAGNOSIS:
+1. Check the lag on the standby:
+SQL> select name, value, time_computed from v$dataguard_stats where name in ('transport lag', 'apply lag');
+2. Check the broker and the gap:
+DGMGRL> show configuration;
+SQL> select thread#, low_sequence#, high_sequence# from v$archive_gap;
+There is a gap starting at sequence 90455.
+SQL> select process, status, sequence# from v$managed_standby;
+The MRP process is waiting for the missing log.
+ROOT CAUSE: The managed recovery process stopped after an error and was not restarted. Redo is arriving but nobody applies it, so the apply lag grows.
+FIX: Fix redo transport first and check log_archive_dest_2 on the primary. If recovery is stopped, start it on the standby:
+SQL> alter database recover managed standby database disconnect from session;
+If logs are missing, restore them on the primary so that they can be shipped, and the gap resolves automatically.
+PREVENTION: Alert on transport lag and apply lag separately. Check the broker status every day.
+
+INCIDENT: Shared pool memory exhausted
+ERROR: ORA-04031
+DATABASE: SALESDB version 23.26.1 on host dbhost07
+SYMPTOM: Sessions fail at random with a shared memory error. New logons are sometimes rejected.
+ALERT LOG:
+ORA-04031: unable to allocate 32 bytes of shared memory ("shared pool","unknown object","sga heap(1,0)","free memory")
+DIAGNOSIS:
+1. Check free memory in the shared pool:
+SQL> select pool, name, bytes/1024/1024 mb from v$sgastat where pool = 'shared pool' and name = 'free memory';
+2. Check for SQL that does not use bind variables:
+SQL> select force_matching_signature, count(*) from v$sql group by force_matching_signature having count(*) > 100 order by 2 desc;
+Thousands of similar statements differ only in literal values.
+ROOT CAUSE: The shared pool is too small and fragmented. Oracle could not find a contiguous chunk of free memory for the request.
+FIX: For immediate relief flush the shared pool, knowing that this causes hard parsing for a while:
+SQL> alter system flush shared_pool;
+Then increase the memory:
+SQL> alter system set sga_target = 24g scope=spfile;
+The permanent fix is to change the application to use bind variables.
+PREVENTION: Track hard parse rate in AWR. Work with developers so that SQL uses bind variables.
+
+INCIDENT: Archiver stuck, recovery area full
+ERROR: ORA-00257
+DATABASE: INVPROD version 19.24 on host blr-ora-01
+SYMPTOM: The database is frozen. DML sessions wait on log file switch (archiving needed).
+ALERT LOG:
+ORA-00257: Archiver error. Connect AS SYSDBA only until resolved.
+ORA-19809: limit exceeded for recovery files
+ORA-19815: WARNING: db_recovery_file_dest_size of 200G is 100.00% used
+DIAGNOSIS:
+1. Check the fast recovery area usage:
+SQL> select file_type, percent_space_used, percent_space_reclaimable from v$recovery_area_usage;
+ARCHIVED LOG is using almost all the space and nothing is reclaimable.
+2. Check the size limit:
+SQL> show parameter db_recovery_file_dest_size
+ROOT CAUSE: The archive log backup job failed for two days. Archived logs were not deleted, the recovery area filled up, and the archiver process is stuck.
+FIX: Free space by backing up and deleting archived logs:
+RMAN> backup archivelog all delete input;
+If you need space immediately, increase the limit:
+SQL> alter system set db_recovery_file_dest_size = 400g scope=both;
+The archiver resumes automatically and sessions continue.
+PREVENTION: Monitor v$recovery_area_usage and alert at 80 percent. Make sure the archive log backup job runs and reports failures.
+
+INCIDENT: ASM diskgroup full
+ERROR: ORA-15041
+DATABASE: INVPROD version 19.21 on host dbhost07
+SYMPTOM: Backups and datafile extensions fail because diskgroup RECO has no space.
+ALERT LOG:
+ORA-15041: diskgroup "RECO" space exhausted
+DIAGNOSIS:
+1. Check diskgroup space:
+SQL> select name, type, total_mb, free_mb, usable_file_mb from v$asm_diskgroup;
+Diskgroup RECO has 512 MB free and usable_file_mb is close to zero.
+2. The same check from the command line:
+$ asmcmd lsdg
+ROOT CAUSE: Diskgroup RECO is full. With normal redundancy every extent is mirrored, so usable_file_mb is the number that matters, not free_mb.
+FIX: Add a disk to the diskgroup and let ASM rebalance:
+SQL> alter diskgroup RECO add disk '/dev/mapper/asm_reco06' rebalance power 8;
+Monitor the rebalance:
+SQL> select operation, state, power, est_minutes from v$asm_operation;
+Space becomes available while the rebalance runs.
+PREVENTION: Alert on usable_file_mb, not only on free_mb. Plan capacity before the diskgroup passes 80 percent.
+
+INCIDENT: Archiver stuck, recovery area full
+ERROR: ORA-00257
+DATABASE: BILLDB version 23.26.1 on host racnode1
+SYMPTOM: All application sessions hang. New connections fail with an archiver error. Only SYSDBA can connect.
+ALERT LOG:
+ORA-00257: Archiver error. Connect AS SYSDBA only until resolved.
+ORA-19809: limit exceeded for recovery files
+ORA-19815: WARNING: db_recovery_file_dest_size of 200G is 100.00% used
+DIAGNOSIS:
+1. Check the fast recovery area usage:
+SQL> select file_type, percent_space_used, percent_space_reclaimable from v$recovery_area_usage;
+ARCHIVED LOG is using almost all the space and nothing is reclaimable.
+2. Check the size limit:
+SQL> show parameter db_recovery_file_dest_size
+ROOT CAUSE: The fast recovery area is full of archived logs. The archiver cannot write a new archived log, so the online redo logs cannot be reused and the database stops all changes.
+FIX: Free space by backing up and deleting archived logs:
+RMAN> backup archivelog all delete input;
+If you need space immediately, increase the limit:
+SQL> alter system set db_recovery_file_dest_size = 400g scope=both;
+The archiver resumes automatically and sessions continue.
+PREVENTION: Monitor v$recovery_area_usage and alert at 80 percent. Make sure the archive log backup job runs and reports failures.
+
+INCIDENT: Snapshot too old
+ERROR: ORA-01555
+DATABASE: DWHPROD version 19.26 on host blr-ora-01
+SYMPTOM: The nightly export fails after running for 120 minutes. Short queries work fine.
+ALERT LOG:
+ORA-01555: snapshot too old: rollback segment number 12 with name "_SYSSMU12_3456$" too small
+DIAGNOSIS:
+1. Check undo retention:
+SQL> show parameter undo_retention
+undo_retention is 3600 seconds.
+2. Check the longest query and the tuned retention:
+SQL> select max(maxquerylen), max(tuned_undoretention) from v$undostat;
+The longest query ran 7200 seconds, which is longer than the undo retention.
+ROOT CAUSE: The query needs a read consistent image of blocks that were changed after the query started. The undo for those changes was already overwritten, so Oracle cannot rebuild the old image.
+FIX: Increase undo retention and make sure the undo tablespace can hold it:
+SQL> alter system set undo_retention = 9000 scope=both;
+SQL> alter tablespace UNDOTBS1 add datafile '+DATA' size 10g;
+Also tune the query so that it runs faster, and avoid heavy DML on AUDIT_LOG during the report.
+PREVENTION: Size the undo tablespace for the longest query. Schedule long reports outside the batch update window.
+
+INCIDENT: Snapshot too old
+ERROR: ORA-01555
+DATABASE: CRMPRD version 19.24 on host blr-ora-01
+SYMPTOM: A long running report on STOCK_MOVES fails after 180 minutes.
+ALERT LOG:
+ORA-01555: snapshot too old: rollback segment number 12 with name "_SYSSMU12_3456$" too small
+DIAGNOSIS:
+1. Check undo retention:
+SQL> show parameter undo_retention
+undo_retention is 1800 seconds.
+2. Check the longest query and the tuned retention:
+SQL> select max(maxquerylen), max(tuned_undoretention) from v$undostat;
+The longest query ran 10800 seconds, which is longer than the undo retention.
+ROOT CAUSE: The query needs a read consistent image of blocks that were changed after the query started. The undo for those changes was already overwritten, so Oracle cannot rebuild the old image.
+FIX: Increase undo retention and make sure the undo tablespace can hold it:
+SQL> alter system set undo_retention = 12600 scope=both;
+SQL> alter tablespace UNDOTBS1 add datafile '+DATA' size 10g;
+Also tune the query so that it runs faster, and avoid heavy DML on STOCK_MOVES during the report.
+PREVENTION: Size the undo tablespace for the longest query. Schedule long reports outside the batch update window.
+
+INCIDENT: Data Guard standby lag
+ERROR: ORA-16853
+DATABASE: INVPROD version 19.24 on host racnode1
+SYMPTOM: Monitoring reports that the standby apply lag is 180 minutes and growing.
+ALERT LOG:
+ORA-16853: apply lag has exceeded specified threshold
+DIAGNOSIS:
+1. Check the lag on the standby:
+SQL> select name, value, time_computed from v$dataguard_stats where name in ('transport lag', 'apply lag');
+2. Check the broker and the gap:
+DGMGRL> show configuration;
+SQL> select thread#, low_sequence#, high_sequence# from v$archive_gap;
+There is a gap starting at sequence 88211.
+SQL> select process, status, sequence# from v$managed_standby;
+The MRP process is waiting for the missing log.
+ROOT CAUSE: The managed recovery process stopped after an error and was not restarted. Redo is arriving but nobody applies it, so the apply lag grows.
+FIX: Fix redo transport first and check log_archive_dest_2 on the primary. If recovery is stopped, start it on the standby:
+SQL> alter database recover managed standby database disconnect from session;
+If logs are missing, restore them on the primary so that they can be shipped, and the gap resolves automatically.
+PREVENTION: Alert on transport lag and apply lag separately. Check the broker status every day.
+
+INCIDENT: Shared pool memory exhausted
+ERROR: ORA-04031
+DATABASE: SALESDB version 23.26.1 on host exa-db03
+SYMPTOM: Sessions fail at random with a shared memory error. New logons are sometimes rejected.
+ALERT LOG:
+ORA-04031: unable to allocate 32 bytes of shared memory ("shared pool","unknown object","sga heap(1,0)","free memory")
+DIAGNOSIS:
+1. Check free memory in the shared pool:
+SQL> select pool, name, bytes/1024/1024 mb from v$sgastat where pool = 'shared pool' and name = 'free memory';
+2. Check for SQL that does not use bind variables:
+SQL> select force_matching_signature, count(*) from v$sql group by force_matching_signature having count(*) > 100 order by 2 desc;
+Thousands of similar statements differ only in literal values.
+ROOT CAUSE: The shared pool is too small and fragmented. Oracle could not find a contiguous chunk of free memory for the request.
+FIX: For immediate relief flush the shared pool, knowing that this causes hard parsing for a while:
+SQL> alter system flush shared_pool;
+Then increase the memory:
+SQL> alter system set sga_target = 24g scope=spfile;
+The permanent fix is to change the application to use bind variables.
+PREVENTION: Track hard parse rate in AWR. Work with developers so that SQL uses bind variables.
+
+INCIDENT: Archiver stuck, recovery area full
+ERROR: ORA-00257
+DATABASE: CRMPRD version 19.26 on host ora-prd-04
+SYMPTOM: All application sessions hang. New connections fail with an archiver error. Only SYSDBA can connect.
+ALERT LOG:
+ORA-00257: Archiver error. Connect AS SYSDBA only until resolved.
+ORA-19809: limit exceeded for recovery files
+ORA-19815: WARNING: db_recovery_file_dest_size of 100G is 100.00% used
+DIAGNOSIS:
+1. Check the fast recovery area usage:
+SQL> select file_type, percent_space_used, percent_space_reclaimable from v$recovery_area_usage;
+ARCHIVED LOG is using almost all the space and nothing is reclaimable.
+2. Check the size limit:
+SQL> show parameter db_recovery_file_dest_size
+ROOT CAUSE: The fast recovery area is full of archived logs. The archiver cannot write a new archived log, so the online redo logs cannot be reused and the database stops all changes.
+FIX: Free space by backing up and deleting archived logs:
+RMAN> backup archivelog all delete input;
+If you need space immediately, increase the limit:
+SQL> alter system set db_recovery_file_dest_size = 200g scope=both;
+The archiver resumes automatically and sessions continue.
+PREVENTION: Monitor v$recovery_area_usage and alert at 80 percent. Make sure the archive log backup job runs and reports failures.
+
+INCIDENT: Shared pool memory exhausted
+ERROR: ORA-04031
+DATABASE: LOGIDB version 19.26 on host racnode2
+SYMPTOM: Sessions fail at random with a shared memory error. New logons are sometimes rejected.
+ALERT LOG:
+ORA-04031: unable to allocate 65560 bytes of shared memory ("shared pool","unknown object","sga heap(1,0)","free memory")
+DIAGNOSIS:
+1. Check free memory in the shared pool:
+SQL> select pool, name, bytes/1024/1024 mb from v$sgastat where pool = 'shared pool' and name = 'free memory';
+2. Check for SQL that does not use bind variables:
+SQL> select force_matching_signature, count(*) from v$sql group by force_matching_signature having count(*) > 100 order by 2 desc;
+Thousands of similar statements differ only in literal values.
+ROOT CAUSE: The application builds SQL with literal values instead of bind variables. Every statement is hard parsed and stored separately, which fills and fragments the shared pool.
+FIX: For immediate relief flush the shared pool, knowing that this causes hard parsing for a while:
+SQL> alter system flush shared_pool;
+Then increase the memory:
+SQL> alter system set sga_target = 24g scope=spfile;
+The permanent fix is to change the application to use bind variables.
+PREVENTION: Track hard parse rate in AWR. Work with developers so that SQL uses bind variables.
+
+INCIDENT: Shared pool memory exhausted
+ERROR: ORA-04031
+DATABASE: BILLDB version 19.26 on host blr-ora-02
+SYMPTOM: The application throws memory allocation errors during peak hours. Parsing is slow.
+ALERT LOG:
+ORA-04031: unable to allocate 65560 bytes of shared memory ("shared pool","unknown object","sga heap(1,0)","free memory")
+DIAGNOSIS:
+1. Check free memory in the shared pool:
+SQL> select pool, name, bytes/1024/1024 mb from v$sgastat where pool = 'shared pool' and name = 'free memory';
+2. Check for SQL that does not use bind variables:
+SQL> select force_matching_signature, count(*) from v$sql group by force_matching_signature having count(*) > 100 order by 2 desc;
+Thousands of similar statements differ only in literal values.
+ROOT CAUSE: The application builds SQL with literal values instead of bind variables. Every statement is hard parsed and stored separately, which fills and fragments the shared pool.
+FIX: For immediate relief flush the shared pool, knowing that this causes hard parsing for a while:
+SQL> alter system flush shared_pool;
+Then increase the memory:
+SQL> alter system set sga_target = 24g scope=spfile;
+The permanent fix is to change the application to use bind variables.
+PREVENTION: Track hard parse rate in AWR. Work with developers so that SQL uses bind variables.
+
+INCIDENT: RAC node eviction
+ERROR: CRS-1607
+DATABASE: QASDB version 19.21 on host blr-ora-02
+SYMPTOM: Node racnode2 rebooted without warning. Instances on racnode2 went down and sessions failed over to racnode1.
+ALERT LOG:
+CRS-1612: Network communication with node racnode2 (2) has been missing for 50% of the timeout interval.
+CRS-1610: Network communication with node racnode2 (2) has been missing for 90% of the timeout interval.
+CRS-1607: Node racnode2 is being evicted in cluster incarnation 412345678
+DIAGNOSIS:
+1. Read the ocssd trace on both nodes and compare the timestamps of the missed network heartbeats.
+Check the CSS timeout:
+$ crsctl get css misscount
+The misscount is 30 seconds.
+2. Check the private interconnect:
+$ oifcfg getif
+$ ping -I eth1 -c 5 racnode2-priv
+Check /var/log/messages for link down messages on the private interface. Check OSWatcher data for CPU and memory starvation at the time of the eviction.
+ROOT CAUSE: The private interconnect between the nodes failed. Node racnode2 missed the network heartbeat for longer than misscount, so CSS evicted it to protect the cluster from split brain.
+FIX: Repair the private network: check the NIC, the cable, the switch port and the bonding configuration. After the network is stable, start the clusterware on the evicted node:
+# crsctl start crs
+Then verify:
+$ crsctl check cluster -all
+$ crsctl stat res -t
+PREVENTION: Use redundant private interfaces. Monitor packet loss on the interconnect. Keep OSWatcher running so that evidence is available.
+
+INCIDENT: RAC node eviction
+ERROR: CRS-1607
+DATABASE: INVPROD version 23.26.1 on host blr-ora-01
+SYMPTOM: Node racnode2 rebooted without warning. Instances on racnode2 went down and sessions failed over to racnode1.
+ALERT LOG:
+CRS-1612: Network communication with node racnode2 (2) has been missing for 50% of the timeout interval.
+CRS-1610: Network communication with node racnode2 (2) has been missing for 90% of the timeout interval.
+CRS-1607: Node racnode2 is being evicted in cluster incarnation 412345678
+DIAGNOSIS:
+1. Read the ocssd trace on both nodes and compare the timestamps of the missed network heartbeats.
+Check the CSS timeout:
+$ crsctl get css misscount
+The misscount is 30 seconds.
+2. Check the private interconnect:
+$ oifcfg getif
+$ ping -I eth1 -c 5 racnode2-priv
+Check /var/log/messages for link down messages on the private interface. Check OSWatcher data for CPU and memory starvation at the time of the eviction.
+ROOT CAUSE: The private interconnect between the nodes failed. Node racnode2 missed the network heartbeat for longer than misscount, so CSS evicted it to protect the cluster from split brain.
+FIX: Repair the private network: check the NIC, the cable, the switch port and the bonding configuration. After the network is stable, start the clusterware on the evicted node:
+# crsctl start crs
+Then verify:
+$ crsctl check cluster -all
+$ crsctl stat res -t
+PREVENTION: Use redundant private interfaces. Monitor packet loss on the interconnect. Keep OSWatcher running so that evidence is available.
+
+INCIDENT: Deadlock
+ERROR: ORA-00060
+DATABASE: PAYPRD version 23.26.1 on host dbhost07
+SYMPTOM: Two application jobs fail when they run at the same time. Each one works when it runs alone.
+ALERT LOG:
+ORA-00060: deadlock detected while waiting for resource
+The alert log points to a trace file that contains the deadlock graph.
+DIAGNOSIS:
+1. Open the trace file named in the alert log and read the deadlock graph. It shows two sessions, each holding a TX lock in exclusive mode and waiting for the lock held by the other.
+2. Check for foreign keys without an index:
+SQL> select table_name, constraint_name from dba_constraints where constraint_type = 'R' and owner = 'APPUSER';
+ROOT CAUSE: Session one locked a row in ORDERS and then wanted a row in AUDIT_LOG. Session two locked the same rows in the opposite order. Each waits for the other, so Oracle detects the deadlock and rolls back one statement.
+FIX: Oracle already resolved the deadlock by rolling back one statement. The failed session must roll back and retry. The real fix is in the application: lock rows in the same order in every transaction, and create an index on unindexed foreign key columns.
+PREVENTION: Review the deadlock graph with the developers. Keep transactions short and lock rows in a consistent order.
+
+INCIDENT: Data Guard standby lag
+ERROR: ORA-16853
+DATABASE: INVPROD version 19.26 on host blr-ora-01
+SYMPTOM: Monitoring reports that the standby apply lag is 45 minutes and growing.
+ALERT LOG:
+ORA-16853: apply lag has exceeded specified threshold
+DIAGNOSIS:
+1. Check the lag on the standby:
+SQL> select name, value, time_computed from v$dataguard_stats where name in ('transport lag', 'apply lag');
+2. Check the broker and the gap:
+DGMGRL> show configuration;
+SQL> select thread#, low_sequence#, high_sequence# from v$archive_gap;
+There is a gap starting at sequence 120377.
+SQL> select process, status, sequence# from v$managed_standby;
+The MRP process is waiting for the missing log.
+ROOT CAUSE: A network problem stopped redo transport for a while. The standby is missing archived logs, so the apply process waits for the gap to be resolved.
+FIX: Fix redo transport first and check log_archive_dest_2 on the primary. If recovery is stopped, start it on the standby:
+SQL> alter database recover managed standby database disconnect from session;
+If logs are missing, restore them on the primary so that they can be shipped, and the gap resolves automatically.
+PREVENTION: Alert on transport lag and apply lag separately. Check the broker status every day.
+
+INCIDENT: Shared pool memory exhausted
+ERROR: ORA-04031
+DATABASE: DWHPROD version 19.26 on host blr-ora-02
+SYMPTOM: The application throws memory allocation errors during peak hours. Parsing is slow.
+ALERT LOG:
+ORA-04031: unable to allocate 32 bytes of shared memory ("shared pool","unknown object","sga heap(1,0)","free memory")
+DIAGNOSIS:
+1. Check free memory in the shared pool:
+SQL> select pool, name, bytes/1024/1024 mb from v$sgastat where pool = 'shared pool' and name = 'free memory';
+2. Check for SQL that does not use bind variables:
+SQL> select force_matching_signature, count(*) from v$sql group by force_matching_signature having count(*) > 100 order by 2 desc;
+Thousands of similar statements differ only in literal values.
+ROOT CAUSE: The application builds SQL with literal values instead of bind variables. Every statement is hard parsed and stored separately, which fills and fragments the shared pool.
+FIX: For immediate relief flush the shared pool, knowing that this causes hard parsing for a while:
+SQL> alter system flush shared_pool;
+Then increase the memory:
+SQL> alter system set sga_target = 24g scope=spfile;
+The permanent fix is to change the application to use bind variables.
+PREVENTION: Track hard parse rate in AWR. Work with developers so that SQL uses bind variables.
+
+INCIDENT: Blocking session, row lock contention
+ERROR: enq: TX - row lock contention
+DATABASE: SALESDB version 19.24 on host blr-ora-02
+SYMPTOM: Updates on INVOICES are stuck. Active sessions keep increasing.
+ALERT LOG:
+No ORA error in the alert log. Sessions are waiting on event enq: TX - row lock contention.
+DIAGNOSIS:
+1. Find the blocker:
+SQL> select sid, serial#, blocking_session, event, seconds_in_wait from v$session where blocking_session is not null;
+Several sessions are blocked by session 733 for 1800 seconds.
+2. Check what the blocker is doing:
+SQL> select sid, serial#, status, sql_id, last_call_et from v$session where sid = 733;
+The blocking session is INACTIVE. It updated rows and never committed.
+ROOT CAUSE: A session updated rows and did not commit or roll back. Other sessions that want the same rows must wait until the lock is released.
+FIX: Ask the owner of the blocking session to commit or roll back. If the owner cannot be reached, kill the blocker:
+SQL> alter system kill session '733,5521' immediate;
+The waiting sessions continue as soon as the lock is released.
+PREVENTION: Keep transactions short. Applications must commit promptly. Set an idle timeout for sessions that hold locks.
+
+INCIDENT: Temp tablespace full
+ERROR: ORA-01652
+DATABASE: DWHPROD version 23.26.1 on host ora-prd-04
+SYMPTOM: Queries with hash joins and order by fail for user SALES.
+ALERT LOG:
+ORA-01652: unable to extend temp segment by 128 in tablespace TEMP
+DIAGNOSIS:
+1. Check temp space:
+SQL> select tablespace_name, tablespace_size/1024/1024 mb, free_space/1024/1024 free_mb from dba_temp_free_space;
+2. Find which session is using temp:
+SQL> select s.sid, s.username, u.segtype, u.blocks from v$tempseg_usage u, v$session s where u.session_addr = s.saddr order by u.blocks desc;
+One session is using most of the temp space for a hash join.
+ROOT CAUSE: The temp tablespace is too small for the workload. Several parallel queries were sorting at the same time.
+FIX: Add a tempfile for immediate relief:
+SQL> alter tablespace TEMP add tempfile '+DATA' size 20g;
+Then tune the SQL statement that uses the most temp space. Check the join conditions and the execution plan.
+PREVENTION: Monitor temp usage. Review SQL that uses large sorts. Consider a separate temp tablespace for batch users.
+
+INCIDENT: Snapshot too old
+ERROR: ORA-01555
+DATABASE: PRODFIN version 19.21 on host exa-db03
+SYMPTOM: A long running report on SHIPMENTS fails after 240 minutes.
+ALERT LOG:
+ORA-01555: snapshot too old: rollback segment number 12 with name "_SYSSMU12_3456$" too small
+DIAGNOSIS:
+1. Check undo retention:
+SQL> show parameter undo_retention
+undo_retention is 900 seconds.
+2. Check the longest query and the tuned retention:
+SQL> select max(maxquerylen), max(tuned_undoretention) from v$undostat;
+The longest query ran 14400 seconds, which is longer than the undo retention.
+ROOT CAUSE: The query needs a read consistent image of blocks that were changed after the query started. The undo for those changes was already overwritten, so Oracle cannot rebuild the old image.
+FIX: Increase undo retention and make sure the undo tablespace can hold it:
+SQL> alter system set undo_retention = 16200 scope=both;
+SQL> alter tablespace UNDOTBS1 add datafile '+DATA' size 10g;
+Also tune the query so that it runs faster, and avoid heavy DML on SHIPMENTS during the report.
+PREVENTION: Size the undo tablespace for the longest query. Schedule long reports outside the batch update window.
+
+INCIDENT: Archiver stuck, recovery area full
+ERROR: ORA-00257
+DATABASE: CRMPRD version 19.24 on host blr-ora-01
+SYMPTOM: The database is frozen. DML sessions wait on log file switch (archiving needed).
+ALERT LOG:
+ORA-00257: Archiver error. Connect AS SYSDBA only until resolved.
+ORA-19809: limit exceeded for recovery files
+ORA-19815: WARNING: db_recovery_file_dest_size of 500G is 100.00% used
+DIAGNOSIS:
+1. Check the fast recovery area usage:
+SQL> select file_type, percent_space_used, percent_space_reclaimable from v$recovery_area_usage;
+ARCHIVED LOG is using almost all the space and nothing is reclaimable.
+2. Check the size limit:
+SQL> show parameter db_recovery_file_dest_size
+ROOT CAUSE: The archive log backup job failed for two days. Archived logs were not deleted, the recovery area filled up, and the archiver process is stuck.
+FIX: Free space by backing up and deleting archived logs:
+RMAN> backup archivelog all delete input;
+If you need space immediately, increase the limit:
+SQL> alter system set db_recovery_file_dest_size = 1000g scope=both;
+The archiver resumes automatically and sessions continue.
+PREVENTION: Monitor v$recovery_area_usage and alert at 80 percent. Make sure the archive log backup job runs and reports failures.
+
+INCIDENT: ASM diskgroup full
+ERROR: ORA-15041
+DATABASE: BILLDB version 19.21 on host dbhost07
+SYMPTOM: Backups and datafile extensions fail because diskgroup DATA01 has no space.
+ALERT LOG:
+ORA-15041: diskgroup "DATA01" space exhausted
+DIAGNOSIS:
+1. Check diskgroup space:
+SQL> select name, type, total_mb, free_mb, usable_file_mb from v$asm_diskgroup;
+Diskgroup DATA01 has 512 MB free and usable_file_mb is close to zero.
+2. The same check from the command line:
+$ asmcmd lsdg
+ROOT CAUSE: Diskgroup DATA01 is full. With normal redundancy every extent is mirrored, so usable_file_mb is the number that matters, not free_mb.
+FIX: Add a disk to the diskgroup and let ASM rebalance:
+SQL> alter diskgroup DATA01 add disk '/dev/mapper/asm_data0105' rebalance power 8;
+Monitor the rebalance:
+SQL> select operation, state, power, est_minutes from v$asm_operation;
+Space becomes available while the rebalance runs.
+PREVENTION: Alert on usable_file_mb, not only on free_mb. Plan capacity before the diskgroup passes 80 percent.
+
+INCIDENT: Data Guard standby lag
+ERROR: ORA-16853
+DATABASE: PAYPRD version 19.24 on host dbhost12
+SYMPTOM: Monitoring reports that the standby apply lag is 90 minutes and growing.
+ALERT LOG:
+ORA-16853: apply lag has exceeded specified threshold
+DIAGNOSIS:
+1. Check the lag on the standby:
+SQL> select name, value, time_computed from v$dataguard_stats where name in ('transport lag', 'apply lag');
+2. Check the broker and the gap:
+DGMGRL> show configuration;
+SQL> select thread#, low_sequence#, high_sequence# from v$archive_gap;
+There is a gap starting at sequence 90455.
+SQL> select process, status, sequence# from v$managed_standby;
+The MRP process is waiting for the missing log.
+ROOT CAUSE: The managed recovery process stopped after an error and was not restarted. Redo is arriving but nobody applies it, so the apply lag grows.
+FIX: Fix redo transport first and check log_archive_dest_2 on the primary. If recovery is stopped, start it on the standby:
+SQL> alter database recover managed standby database disconnect from session;
+If logs are missing, restore them on the primary so that they can be shipped, and the gap resolves automatically.
+PREVENTION: Alert on transport lag and apply lag separately. Check the broker status every day.
+
+INCIDENT: Archiver stuck, recovery area full
+ERROR: ORA-00257
+DATABASE: MESPROD version 19.26 on host blr-ora-02
+SYMPTOM: All application sessions hang. New connections fail with an archiver error. Only SYSDBA can connect.
+ALERT LOG:
+ORA-00257: Archiver error. Connect AS SYSDBA only until resolved.
+ORA-19809: limit exceeded for recovery files
+ORA-19815: WARNING: db_recovery_file_dest_size of 300G is 100.00% used
+DIAGNOSIS:
+1. Check the fast recovery area usage:
+SQL> select file_type, percent_space_used, percent_space_reclaimable from v$recovery_area_usage;
+ARCHIVED LOG is using almost all the space and nothing is reclaimable.
+2. Check the size limit:
+SQL> show parameter db_recovery_file_dest_size
+ROOT CAUSE: The archive log backup job failed for two days. Archived logs were not deleted, the recovery area filled up, and the archiver process is stuck.
+FIX: Free space by backing up and deleting archived logs:
+RMAN> backup archivelog all delete input;
+If you need space immediately, increase the limit:
+SQL> alter system set db_recovery_file_dest_size = 600g scope=both;
+The archiver resumes automatically and sessions continue.
+PREVENTION: Monitor v$recovery_area_usage and alert at 80 percent. Make sure the archive log backup job runs and reports failures.
+
+INCIDENT: Tablespace full
+ERROR: ORA-01653
+DATABASE: DWHPROD version 19.24 on host ora-prd-04
+SYMPTOM: Application inserts into FIN.SHIPMENTS are failing. Users report that saving a record returns an error.
+ALERT LOG:
+ORA-01653: unable to extend table FIN.SHIPMENTS by 8192 in tablespace USERS
+DIAGNOSIS:
+1. Check how full the tablespace is:
+SQL> select tablespace_name, used_percent from dba_tablespace_usage_metrics where tablespace_name = 'USERS';
+The tablespace USERS is 98 percent used.
+2. Check the datafiles and autoextend:
+SQL> select file_name, bytes/1024/1024 mb, autoextensible from dba_data_files where tablespace_name = 'USERS';
+ROOT CAUSE: Data growth filled tablespace USERS. The datafiles reached their maximum size, so the segment cannot extend.
+FIX: Add a datafile to the tablespace:
+SQL> alter tablespace USERS add datafile '+DATA' size 5g autoextend on next 1g maxsize 32767m;
+Then ask the application team to retry the insert.
+PREVENTION: Monitor used_percent and raise an alert at 85 percent. Review the growth trend of USERS every month.
+
+INCIDENT: Temp tablespace full
+ERROR: ORA-01652
+DATABASE: PRODFIN version 19.21 on host racnode1
+SYMPTOM: A report from schema HRMS fails during a large sort. Other sessions also start failing.
+ALERT LOG:
+ORA-01652: unable to extend temp segment by 128 in tablespace TEMP
+DIAGNOSIS:
+1. Check temp space:
+SQL> select tablespace_name, tablespace_size/1024/1024 mb, free_space/1024/1024 free_mb from dba_temp_free_space;
+2. Find which session is using temp:
+SQL> select s.sid, s.username, u.segtype, u.blocks from v$tempseg_usage u, v$session s where u.session_addr = s.saddr order by u.blocks desc;
+One session is using most of the temp space for a hash join.
+ROOT CAUSE: The temp tablespace is too small for the workload. Several parallel queries were sorting at the same time.
+FIX: Add a tempfile for immediate relief:
+SQL> alter tablespace TEMP add tempfile '+DATA' size 20g;
+Then tune the SQL statement that uses the most temp space. Check the join conditions and the execution plan.
+PREVENTION: Monitor temp usage. Review SQL that uses large sorts. Consider a separate temp tablespace for batch users.
+
+INCIDENT: Archiver stuck, recovery area full
+ERROR: ORA-00257
+DATABASE: BILLDB version 19.21 on host blr-ora-02
+SYMPTOM: The database is frozen. DML sessions wait on log file switch (archiving needed).
+ALERT LOG:
+ORA-00257: Archiver error. Connect AS SYSDBA only until resolved.
+ORA-19809: limit exceeded for recovery files
+ORA-19815: WARNING: db_recovery_file_dest_size of 100G is 100.00% used
+DIAGNOSIS:
+1. Check the fast recovery area usage:
+SQL> select file_type, percent_space_used, percent_space_reclaimable from v$recovery_area_usage;
+ARCHIVED LOG is using almost all the space and nothing is reclaimable.
+2. Check the size limit:
+SQL> show parameter db_recovery_file_dest_size
+ROOT CAUSE: The archive log backup job failed for two days. Archived logs were not deleted, the recovery area filled up, and the archiver process is stuck.
+FIX: Free space by backing up and deleting archived logs:
+RMAN> backup archivelog all delete input;
+If you need space immediately, increase the limit:
+SQL> alter system set db_recovery_file_dest_size = 200g scope=both;
+The archiver resumes automatically and sessions continue.
+PREVENTION: Monitor v$recovery_area_usage and alert at 80 percent. Make sure the archive log backup job runs and reports failures.
+
+INCIDENT: Snapshot too old
+ERROR: ORA-01555
+DATABASE: INVPROD version 19.24 on host dbhost12
+SYMPTOM: The nightly export fails after running for 240 minutes. Short queries work fine.
+ALERT LOG:
+ORA-01555: snapshot too old: rollback segment number 12 with name "_SYSSMU12_3456$" too small
+DIAGNOSIS:
+1. Check undo retention:
+SQL> show parameter undo_retention
+undo_retention is 3600 seconds.
+2. Check the longest query and the tuned retention:
+SQL> select max(maxquerylen), max(tuned_undoretention) from v$undostat;
+The longest query ran 14400 seconds, which is longer than the undo retention.
+ROOT CAUSE: Undo data needed for read consistency was overwritten before the long query finished. The undo tablespace is too small to keep undo for the full query time.
+FIX: Increase undo retention and make sure the undo tablespace can hold it:
+SQL> alter system set undo_retention = 16200 scope=both;
+SQL> alter tablespace UNDOTBS1 add datafile '+DATA' size 10g;
+Also tune the query so that it runs faster, and avoid heavy DML on SHIPMENTS during the report.
+PREVENTION: Size the undo tablespace for the longest query. Schedule long reports outside the batch update window.
+
+INCIDENT: Snapshot too old
+ERROR: ORA-01555
+DATABASE: ERPDB version 23.26.1 on host exa-db03
+SYMPTOM: The nightly export fails after running for 120 minutes. Short queries work fine.
+ALERT LOG:
+ORA-01555: snapshot too old: rollback segment number 12 with name "_SYSSMU12_3456$" too small
+DIAGNOSIS:
+1. Check undo retention:
+SQL> show parameter undo_retention
+undo_retention is 3600 seconds.
+2. Check the longest query and the tuned retention:
+SQL> select max(maxquerylen), max(tuned_undoretention) from v$undostat;
+The longest query ran 7200 seconds, which is longer than the undo retention.
+ROOT CAUSE: The query needs a read consistent image of blocks that were changed after the query started. The undo for those changes was already overwritten, so Oracle cannot rebuild the old image.
+FIX: Increase undo retention and make sure the undo tablespace can hold it:
+SQL> alter system set undo_retention = 9000 scope=both;
+SQL> alter tablespace UNDOTBS1 add datafile '+DATA' size 10g;
+Also tune the query so that it runs faster, and avoid heavy DML on SHIPMENTS during the report.
+PREVENTION: Size the undo tablespace for the longest query. Schedule long reports outside the batch update window.
+
+INCIDENT: RAC node eviction
+ERROR: CRS-1607
+DATABASE: LOGIDB version 23.26.1 on host dbhost07
+SYMPTOM: The cluster evicted node racnode1. Services relocated to racnode2.
+ALERT LOG:
+CRS-1612: Network communication with node racnode1 (2) has been missing for 50% of the timeout interval.
+CRS-1610: Network communication with node racnode1 (2) has been missing for 90% of the timeout interval.
+CRS-1607: Node racnode1 is being evicted in cluster incarnation 412345678
+DIAGNOSIS:
+1. Read the ocssd trace on both nodes and compare the timestamps of the missed network heartbeats.
+Check the CSS timeout:
+$ crsctl get css misscount
+The misscount is 30 seconds.
+2. Check the private interconnect:
+$ oifcfg getif
+$ ping -I eth1 -c 5 racnode2-priv
+Check /var/log/messages for link down messages on the private interface. Check OSWatcher data for CPU and memory starvation at the time of the eviction.
+ROOT CAUSE: The private interconnect between the nodes failed. Node racnode1 missed the network heartbeat for longer than misscount, so CSS evicted it to protect the cluster from split brain.
+FIX: Repair the private network: check the NIC, the cable, the switch port and the bonding configuration. After the network is stable, start the clusterware on the evicted node:
+# crsctl start crs
+Then verify:
+$ crsctl check cluster -all
+$ crsctl stat res -t
+PREVENTION: Use redundant private interfaces. Monitor packet loss on the interconnect. Keep OSWatcher running so that evidence is available.
+
+INCIDENT: Blocking session, row lock contention
+ERROR: enq: TX - row lock contention
+DATABASE: LOGIDB version 23.26.1 on host ora-prd-04
+SYMPTOM: Updates on SHIPMENTS are stuck. Active sessions keep increasing.
+ALERT LOG:
+No ORA error in the alert log. Sessions are waiting on event enq: TX - row lock contention.
+DIAGNOSIS:
+1. Find the blocker:
+SQL> select sid, serial#, blocking_session, event, seconds_in_wait from v$session where blocking_session is not null;
+Several sessions are blocked by session 388 for 2400 seconds.
+2. Check what the blocker is doing:
+SQL> select sid, serial#, status, sql_id, last_call_et from v$session where sid = 388;
+The blocking session is INACTIVE. It updated rows and never committed.
+ROOT CAUSE: A session updated rows and did not commit or roll back. Other sessions that want the same rows must wait until the lock is released.
+FIX: Ask the owner of the blocking session to commit or roll back. If the owner cannot be reached, kill the blocker:
+SQL> alter system kill session '388,45120' immediate;
+The waiting sessions continue as soon as the lock is released.
+PREVENTION: Keep transactions short. Applications must commit promptly. Set an idle timeout for sessions that hold locks.
+
+INCIDENT: ASM diskgroup full
+ERROR: ORA-15041
+DATABASE: DWHPROD version 23.26.1 on host racnode2
+SYMPTOM: Backups and datafile extensions fail because diskgroup RECO has no space.
+ALERT LOG:
+ORA-15041: diskgroup "RECO" space exhausted
+DIAGNOSIS:
+1. Check diskgroup space:
+SQL> select name, type, total_mb, free_mb, usable_file_mb from v$asm_diskgroup;
+Diskgroup RECO has 512 MB free and usable_file_mb is close to zero.
+2. The same check from the command line:
+$ asmcmd lsdg
+ROOT CAUSE: Database growth consumed diskgroup RECO. No new extents can be allocated for any file in the diskgroup.
+FIX: Add a disk to the diskgroup and let ASM rebalance:
+SQL> alter diskgroup RECO add disk '/dev/mapper/asm_reco08' rebalance power 8;
+Monitor the rebalance:
+SQL> select operation, state, power, est_minutes from v$asm_operation;
+Space becomes available while the rebalance runs.
+PREVENTION: Alert on usable_file_mb, not only on free_mb. Plan capacity before the diskgroup passes 80 percent.
+
+INCIDENT: RAC node eviction
+ERROR: CRS-1607
+DATABASE: SALESDB version 19.24 on host dbhost07
+SYMPTOM: The cluster evicted node racnode1. Services relocated to racnode2.
+ALERT LOG:
+CRS-1612: Network communication with node racnode1 (2) has been missing for 50% of the timeout interval.
+CRS-1610: Network communication with node racnode1 (2) has been missing for 90% of the timeout interval.
+CRS-1607: Node racnode1 is being evicted in cluster incarnation 412345678
+DIAGNOSIS:
+1. Read the ocssd trace on both nodes and compare the timestamps of the missed network heartbeats.
+Check the CSS timeout:
+$ crsctl get css misscount
+The misscount is 30 seconds.
+2. Check the private interconnect:
+$ oifcfg getif
+$ ping -I eth1 -c 5 racnode2-priv
+Check /var/log/messages for link down messages on the private interface. Check OSWatcher data for CPU and memory starvation at the time of the eviction.
+ROOT CAUSE: Node racnode1 was starved of CPU and memory, so the ocssd process could not send the network heartbeat in time. After 30 seconds the other node evicted it.
+FIX: Repair the private network: check the NIC, the cable, the switch port and the bonding configuration. After the network is stable, start the clusterware on the evicted node:
+# crsctl start crs
+Then verify:
+$ crsctl check cluster -all
+$ crsctl stat res -t
+PREVENTION: Use redundant private interfaces. Monitor packet loss on the interconnect. Keep OSWatcher running so that evidence is available.
+
+INCIDENT: Deadlock
+ERROR: ORA-00060
+DATABASE: ERPDB version 23.26.1 on host racnode2
+SYMPTOM: Two application jobs fail when they run at the same time. Each one works when it runs alone.
+ALERT LOG:
+ORA-00060: deadlock detected while waiting for resource
+The alert log points to a trace file that contains the deadlock graph.
+DIAGNOSIS:
+1. Open the trace file named in the alert log and read the deadlock graph. It shows two sessions, each holding a TX lock in exclusive mode and waiting for the lock held by the other.
+2. Check for foreign keys without an index:
+SQL> select table_name, constraint_name from dba_constraints where constraint_type = 'R' and owner = 'HRMS';
+ROOT CAUSE: Session one locked a row in ORDERS and then wanted a row in PAYSLIPS. Session two locked the same rows in the opposite order. Each waits for the other, so Oracle detects the deadlock and rolls back one statement.
+FIX: Oracle already resolved the deadlock by rolling back one statement. The failed session must roll back and retry. The real fix is in the application: lock rows in the same order in every transaction, and create an index on unindexed foreign key columns.
+PREVENTION: Review the deadlock graph with the developers. Keep transactions short and lock rows in a consistent order.
+
+INCIDENT: Data Guard standby lag
+ERROR: ORA-16853
+DATABASE: BILLDB version 23.26.1 on host exa-db03
+SYMPTOM: Monitoring reports that the standby apply lag is 45 minutes and growing.
+ALERT LOG:
+ORA-16853: apply lag has exceeded specified threshold
+DIAGNOSIS:
+1. Check the lag on the standby:
+SQL> select name, value, time_computed from v$dataguard_stats where name in ('transport lag', 'apply lag');
+2. Check the broker and the gap:
+DGMGRL> show configuration;
+SQL> select thread#, low_sequence#, high_sequence# from v$archive_gap;
+There is a gap starting at sequence 120377.
+SQL> select process, status, sequence# from v$managed_standby;
+The MRP process is waiting for the missing log.
+ROOT CAUSE: The managed recovery process stopped after an error and was not restarted. Redo is arriving but nobody applies it, so the apply lag grows.
+FIX: Fix redo transport first and check log_archive_dest_2 on the primary. If recovery is stopped, start it on the standby:
+SQL> alter database recover managed standby database disconnect from session;
+If logs are missing, restore them on the primary so that they can be shipped, and the gap resolves automatically.
+PREVENTION: Alert on transport lag and apply lag separately. Check the broker status every day.
+
+INCIDENT: Blocking session, row lock contention
+ERROR: enq: TX - row lock contention
+DATABASE: SALESDB version 23.26.1 on host exa-db03
+SYMPTOM: Users say the screen hangs when they update SHIPMENTS. No error is shown, the session just waits.
+ALERT LOG:
+No ORA error in the alert log. Sessions are waiting on event enq: TX - row lock contention.
+DIAGNOSIS:
+1. Find the blocker:
+SQL> select sid, serial#, blocking_session, event, seconds_in_wait from v$session where blocking_session is not null;
+Several sessions are blocked by session 388 for 1800 seconds.
+2. Check what the blocker is doing:
+SQL> select sid, serial#, status, sql_id, last_call_et from v$session where sid = 388;
+The blocking session is INACTIVE. It updated rows and never committed.
+ROOT CAUSE: A session updated rows and did not commit or roll back. Other sessions that want the same rows must wait until the lock is released.
+FIX: Ask the owner of the blocking session to commit or roll back. If the owner cannot be reached, kill the blocker:
+SQL> alter system kill session '388,45120' immediate;
+The waiting sessions continue as soon as the lock is released.
+PREVENTION: Keep transactions short. Applications must commit promptly. Set an idle timeout for sessions that hold locks.
+
+INCIDENT: Blocking session, row lock contention
+ERROR: enq: TX - row lock contention
+DATABASE: INVPROD version 19.24 on host blr-ora-02
+SYMPTOM: Users say the screen hangs when they update SHIPMENTS. No error is shown, the session just waits.
+ALERT LOG:
+No ORA error in the alert log. Sessions are waiting on event enq: TX - row lock contention.
+DIAGNOSIS:
+1. Find the blocker:
+SQL> select sid, serial#, blocking_session, event, seconds_in_wait from v$session where blocking_session is not null;
+Several sessions are blocked by session 733 for 600 seconds.
+2. Check what the blocker is doing:
+SQL> select sid, serial#, status, sql_id, last_call_et from v$session where sid = 733;
+The blocking session is INACTIVE. It updated rows and never committed.
+ROOT CAUSE: A session updated rows and did not commit or roll back. Other sessions that want the same rows must wait until the lock is released.
+FIX: Ask the owner of the blocking session to commit or roll back. If the owner cannot be reached, kill the blocker:
+SQL> alter system kill session '733,5521' immediate;
+The waiting sessions continue as soon as the lock is released.
+PREVENTION: Keep transactions short. Applications must commit promptly. Set an idle timeout for sessions that hold locks.
+
+INCIDENT: Temp tablespace full
+ERROR: ORA-01652
+DATABASE: CRMPRD version 19.21 on host dbhost12
+SYMPTOM: Queries with hash joins and order by fail for user INV.
+ALERT LOG:
+ORA-01652: unable to extend temp segment by 128 in tablespace TEMP
+DIAGNOSIS:
+1. Check temp space:
+SQL> select tablespace_name, tablespace_size/1024/1024 mb, free_space/1024/1024 free_mb from dba_temp_free_space;
+2. Find which session is using temp:
+SQL> select s.sid, s.username, u.segtype, u.blocks from v$tempseg_usage u, v$session s where u.session_addr = s.saddr order by u.blocks desc;
+One session is using most of the temp space for a hash join.
+ROOT CAUSE: The temp tablespace is too small for the workload. Several parallel queries were sorting at the same time.
+FIX: Add a tempfile for immediate relief:
+SQL> alter tablespace TEMP add tempfile '+DATA' size 20g;
+Then tune the SQL statement that uses the most temp space. Check the join conditions and the execution plan.
+PREVENTION: Monitor temp usage. Review SQL that uses large sorts. Consider a separate temp tablespace for batch users.
+
+INCIDENT: Temp tablespace full
+ERROR: ORA-01652
+DATABASE: BILLDB version 19.26 on host racnode1
+SYMPTOM: Queries with hash joins and order by fail for user HRMS.
+ALERT LOG:
+ORA-01652: unable to extend temp segment by 128 in tablespace TEMP
+DIAGNOSIS:
+1. Check temp space:
+SQL> select tablespace_name, tablespace_size/1024/1024 mb, free_space/1024/1024 free_mb from dba_temp_free_space;
+2. Find which session is using temp:
+SQL> select s.sid, s.username, u.segtype, u.blocks from v$tempseg_usage u, v$session s where u.session_addr = s.saddr order by u.blocks desc;
+One session is using most of the temp space for a hash join.
+ROOT CAUSE: The temp tablespace is too small for the workload. Several parallel queries were sorting at the same time.
+FIX: Add a tempfile for immediate relief:
+SQL> alter tablespace TEMP add tempfile '+DATA' size 10g;
+Then tune the SQL statement that uses the most temp space. Check the join conditions and the execution plan.
+PREVENTION: Monitor temp usage. Review SQL that uses large sorts. Consider a separate temp tablespace for batch users.
+
+INCIDENT: Archiver stuck, recovery area full
+ERROR: ORA-00257
+DATABASE: HRPRD version 19.24 on host ora-prd-04
+SYMPTOM: All application sessions hang. New connections fail with an archiver error. Only SYSDBA can connect.
+ALERT LOG:
+ORA-00257: Archiver error. Connect AS SYSDBA only until resolved.
+ORA-19809: limit exceeded for recovery files
+ORA-19815: WARNING: db_recovery_file_dest_size of 200G is 100.00% used
+DIAGNOSIS:
+1. Check the fast recovery area usage:
+SQL> select file_type, percent_space_used, percent_space_reclaimable from v$recovery_area_usage;
+ARCHIVED LOG is using almost all the space and nothing is reclaimable.
+2. Check the size limit:
+SQL> show parameter db_recovery_file_dest_size
+ROOT CAUSE: The archive log backup job failed for two days. Archived logs were not deleted, the recovery area filled up, and the archiver process is stuck.
+FIX: Free space by backing up and deleting archived logs:
+RMAN> backup archivelog all delete input;
+If you need space immediately, increase the limit:
+SQL> alter system set db_recovery_file_dest_size = 400g scope=both;
+The archiver resumes automatically and sessions continue.
+PREVENTION: Monitor v$recovery_area_usage and alert at 80 percent. Make sure the archive log backup job runs and reports failures.
+
+INCIDENT: RAC node eviction
+ERROR: CRS-1607
+DATABASE: ERPDB version 19.24 on host blr-ora-02
+SYMPTOM: The cluster evicted node racnode2. Services relocated to racnode1.
+ALERT LOG:
+CRS-1612: Network communication with node racnode2 (2) has been missing for 50% of the timeout interval.
+CRS-1610: Network communication with node racnode2 (2) has been missing for 90% of the timeout interval.
+CRS-1607: Node racnode2 is being evicted in cluster incarnation 412345678
+DIAGNOSIS:
+1. Read the ocssd trace on both nodes and compare the timestamps of the missed network heartbeats.
+Check the CSS timeout:
+$ crsctl get css misscount
+The misscount is 30 seconds.
+2. Check the private interconnect:
+$ oifcfg getif
+$ ping -I eth1 -c 5 racnode2-priv
+Check /var/log/messages for link down messages on the private interface. Check OSWatcher data for CPU and memory starvation at the time of the eviction.
+ROOT CAUSE: The private interconnect between the nodes failed. Node racnode2 missed the network heartbeat for longer than misscount, so CSS evicted it to protect the cluster from split brain.
+FIX: Repair the private network: check the NIC, the cable, the switch port and the bonding configuration. After the network is stable, start the clusterware on the evicted node:
+# crsctl start crs
+Then verify:
+$ crsctl check cluster -all
+$ crsctl stat res -t
+PREVENTION: Use redundant private interfaces. Monitor packet loss on the interconnect. Keep OSWatcher running so that evidence is available.
+
+INCIDENT: Shared pool memory exhausted
+ERROR: ORA-04031
+DATABASE: INVPROD version 23.26.1 on host blr-ora-01
+SYMPTOM: Sessions fail at random with a shared memory error. New logons are sometimes rejected.
+ALERT LOG:
+ORA-04031: unable to allocate 32 bytes of shared memory ("shared pool","unknown object","sga heap(1,0)","free memory")
+DIAGNOSIS:
+1. Check free memory in the shared pool:
+SQL> select pool, name, bytes/1024/1024 mb from v$sgastat where pool = 'shared pool' and name = 'free memory';
+2. Check for SQL that does not use bind variables:
+SQL> select force_matching_signature, count(*) from v$sql group by force_matching_signature having count(*) > 100 order by 2 desc;
+Thousands of similar statements differ only in literal values.
+ROOT CAUSE: The shared pool is too small and fragmented. Oracle could not find a contiguous chunk of free memory for the request.
+FIX: For immediate relief flush the shared pool, knowing that this causes hard parsing for a while:
+SQL> alter system flush shared_pool;
+Then increase the memory:
+SQL> alter system set sga_target = 24g scope=spfile;
+The permanent fix is to change the application to use bind variables.
+PREVENTION: Track hard parse rate in AWR. Work with developers so that SQL uses bind variables.
+
+INCIDENT: RAC node eviction
+ERROR: CRS-1607
+DATABASE: INVPROD version 23.26.1 on host exa-db03
+SYMPTOM: The cluster evicted node racnode1. Services relocated to racnode2.
+ALERT LOG:
+CRS-1612: Network communication with node racnode1 (2) has been missing for 50% of the timeout interval.
+CRS-1610: Network communication with node racnode1 (2) has been missing for 90% of the timeout interval.
+CRS-1607: Node racnode1 is being evicted in cluster incarnation 412345678
+DIAGNOSIS:
+1. Read the ocssd trace on both nodes and compare the timestamps of the missed network heartbeats.
+Check the CSS timeout:
+$ crsctl get css misscount
+The misscount is 30 seconds.
+2. Check the private interconnect:
+$ oifcfg getif
+$ ping -I eth1 -c 5 racnode2-priv
+Check /var/log/messages for link down messages on the private interface. Check OSWatcher data for CPU and memory starvation at the time of the eviction.
+ROOT CAUSE: Node racnode1 was starved of CPU and memory, so the ocssd process could not send the network heartbeat in time. After 30 seconds the other node evicted it.
+FIX: Repair the private network: check the NIC, the cable, the switch port and the bonding configuration. After the network is stable, start the clusterware on the evicted node:
+# crsctl start crs
+Then verify:
+$ crsctl check cluster -all
+$ crsctl stat res -t
+PREVENTION: Use redundant private interfaces. Monitor packet loss on the interconnect. Keep OSWatcher running so that evidence is available.
+
+INCIDENT: Tablespace full
+ERROR: ORA-01653
+DATABASE: SALESDB version 19.21 on host ora-prd-04
+SYMPTOM: Application inserts into FIN.ORDERS are failing. Users report that saving a record returns an error.
+ALERT LOG:
+ORA-01653: unable to extend table FIN.ORDERS by 8192 in tablespace INV_IDX
+DIAGNOSIS:
+1. Check how full the tablespace is:
+SQL> select tablespace_name, used_percent from dba_tablespace_usage_metrics where tablespace_name = 'INV_IDX';
+The tablespace INV_IDX is 97 percent used.
+2. Check the datafiles and autoextend:
+SQL> select file_name, bytes/1024/1024 mb, autoextensible from dba_data_files where tablespace_name = 'INV_IDX';
+ROOT CAUSE: Data growth filled tablespace INV_IDX. The datafiles reached their maximum size, so the segment cannot extend.
+FIX: Add a datafile to the tablespace:
+SQL> alter tablespace INV_IDX add datafile '+DATA' size 10g autoextend on next 1g maxsize 32767m;
+Then ask the application team to retry the insert.
+PREVENTION: Monitor used_percent and raise an alert at 85 percent. Review the growth trend of INV_IDX every month.
+
+INCIDENT: Deadlock
+ERROR: ORA-00060
+DATABASE: PRODFIN version 19.24 on host racnode2
+SYMPTOM: A batch program fails from time to time with a deadlock error on SHIPMENTS.
+ALERT LOG:
+ORA-00060: deadlock detected while waiting for resource
+The alert log points to a trace file that contains the deadlock graph.
+DIAGNOSIS:
+1. Open the trace file named in the alert log and read the deadlock graph. It shows two sessions, each holding a TX lock in exclusive mode and waiting for the lock held by the other.
+2. Check for foreign keys without an index:
+SQL> select table_name, constraint_name from dba_constraints where constraint_type = 'R' and owner = 'APPUSER';
+ROOT CAUSE: Session one locked a row in SHIPMENTS and then wanted a row in PAYSLIPS. Session two locked the same rows in the opposite order. Each waits for the other, so Oracle detects the deadlock and rolls back one statement.
+FIX: Oracle already resolved the deadlock by rolling back one statement. The failed session must roll back and retry. The real fix is in the application: lock rows in the same order in every transaction, and create an index on unindexed foreign key columns.
+PREVENTION: Review the deadlock graph with the developers. Keep transactions short and lock rows in a consistent order.
+
+INCIDENT: Snapshot too old
+ERROR: ORA-01555
+DATABASE: PAYPRD version 23.26.1 on host exa-db03
+SYMPTOM: The nightly export fails after running for 180 minutes. Short queries work fine.
+ALERT LOG:
+ORA-01555: snapshot too old: rollback segment number 12 with name "_SYSSMU12_3456$" too small
+DIAGNOSIS:
+1. Check undo retention:
+SQL> show parameter undo_retention
+undo_retention is 1800 seconds.
+2. Check the longest query and the tuned retention:
+SQL> select max(maxquerylen), max(tuned_undoretention) from v$undostat;
+The longest query ran 10800 seconds, which is longer than the undo retention.
+ROOT CAUSE: Undo data needed for read consistency was overwritten before the long query finished. The undo tablespace is too small to keep undo for the full query time.
+FIX: Increase undo retention and make sure the undo tablespace can hold it:
+SQL> alter system set undo_retention = 12600 scope=both;
+SQL> alter tablespace UNDOTBS1 add datafile '+DATA' size 10g;
+Also tune the query so that it runs faster, and avoid heavy DML on AUDIT_LOG during the report.
+PREVENTION: Size the undo tablespace for the longest query. Schedule long reports outside the batch update window.
+
+INCIDENT: Deadlock
+ERROR: ORA-00060
+DATABASE: MESPROD version 19.26 on host blr-ora-02
+SYMPTOM: A batch program fails from time to time with a deadlock error on STOCK_MOVES.
+ALERT LOG:
+ORA-00060: deadlock detected while waiting for resource
+The alert log points to a trace file that contains the deadlock graph.
+DIAGNOSIS:
+1. Open the trace file named in the alert log and read the deadlock graph. It shows two sessions, each holding a TX lock in exclusive mode and waiting for the lock held by the other.
+2. Check for foreign keys without an index:
+SQL> select table_name, constraint_name from dba_constraints where constraint_type = 'R' and owner = 'FIN';
+ROOT CAUSE: The application locks rows in a different order in two code paths. A deadlock is an application design problem, not a database bug.
+FIX: Oracle already resolved the deadlock by rolling back one statement. The failed session must roll back and retry. The real fix is in the application: lock rows in the same order in every transaction, and create an index on unindexed foreign key columns.
+PREVENTION: Review the deadlock graph with the developers. Keep transactions short and lock rows in a consistent order.
